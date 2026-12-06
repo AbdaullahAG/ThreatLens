@@ -43,6 +43,12 @@ class TestIOCParser:
         urls = [i for i in result.iocs if i.ioc_type == IOCType.URL]
         assert any("evil.com" in i.value for i in urls)
 
+    @pytest.mark.parametrize("punctuation", ["،", "؛", "؟"])
+    def test_url_in_arabic_prose(self, punctuation):
+        url = "https://example.org/report"
+        result = self.parser.parse_text(f"راجع {url}{punctuation}")
+        assert [i.value for i in result.iocs if i.ioc_type == IOCType.URL] == [url]
+
     def test_extract_md5(self):
         result = self.parser.parse_text("File hash: d41d8cd98f00b204e9800998ecf8427e")
         hashes = [i for i in result.iocs if i.ioc_type == IOCType.HASH]

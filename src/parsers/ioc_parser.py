@@ -123,7 +123,7 @@ class IOCParser:
 
         # --- Extract URLs first (before domains consume them) ---
         for url in _RE_URL.findall(text):
-            add(url.rstrip(".,;)\"'"), IOCType.URL)
+            add(url.rstrip(".,;)\"'،؛؟"), IOCType.URL)
 
         # --- Extract IPs ---
         for raw_ip in _RE_IPV4.findall(text):
