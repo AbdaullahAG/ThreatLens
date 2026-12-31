@@ -7,6 +7,7 @@ misconfigured or unreachable SIEM never blocks delivery to the others.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 from src.exporters.base import ExportResult
@@ -65,13 +66,31 @@ def build_exporters(config: Config, selected: Optional[list[str]] = None, verify
     return exporters
 
 
-def results_to_events(results: list[EnrichmentResult]) -> list[dict]:
-    return [result.to_dict() for result in results]
+def results_to_events(results: list[EnrichmentResult], investigation_id: str = "") -> list[dict]:
+    # The full product list exists for local asset matching; it can hold
+    # thousands of entries, so SIEM events keep only the capped display list.
+    local_only = {"affected_cpe_products", "affected_products_truncated"}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return [
+        {
+            "@timestamp": result.looked_up_at or now,
+            "investigation_id": investigation_id,
+            **{key: value for key, value in result.to_dict().items() if key not in local_only},
+            "outdated_sources": result.outdated_sources(),
+            "virustotal_only": result.virustotal_only(),
+            # A source that did not answer has no score, not a score of zero.
+            "abuse_score": result.abuseipdb_value("abuse_score"),
+            "total_reports": result.abuseipdb_value("total_reports"),
+        }
+        for result in results
+    ]
 
 
-def export_results(exporters: list, results: list[EnrichmentResult]) -> list[ExportResult]:
+def export_results(
+    exporters: list, results: list[EnrichmentResult], investigation_id: str = ""
+) -> list[ExportResult]:
     """Send results to every configured exporter, isolating failures per destination."""
-    events = results_to_events(results)
+    events = results_to_events(results, investigation_id)
     outcomes: list[ExportResult] = []
     for exporter in exporters:
         try:

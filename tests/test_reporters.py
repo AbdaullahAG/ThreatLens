@@ -240,3 +240,17 @@ class TestSQLiteCacheIntegration:
 
         assert row is not None
         assert row[0] == 2
+
+
+def test_excel_summary_does_not_count_unknown_or_medium_as_clean(tmp_path):
+    results = [
+        EnrichmentResult(ioc=IOC("8.8.8.8", IOCType.IP), verdict="Unknown"),
+        EnrichmentResult(ioc=IOC("1.1.1.1", IOCType.IP), verdict="Clean"),
+        EnrichmentResult(ioc=IOC("CVE-2020-0001", IOCType.CVE), verdict="Medium"),
+    ]
+    sheet = load_workbook(ExcelReporter().generate(results, str(tmp_path))).worksheets[0]
+    assert [cell.value for cell in sheet[4]] == [
+        "IOC Type", "Total", "Malicious / Critical", "Suspicious / High-Medium", "Clean / Low", "Unknown", None,
+    ]
+    assert [cell.value for cell in sheet[5]][1:6] == [2, 0, 0, 1, 1]
+    assert [cell.value for cell in sheet[6]][1:6] == [1, 0, 1, 0, 0]

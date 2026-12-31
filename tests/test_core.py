@@ -157,6 +157,7 @@ class TestEnrichmentResult:
 
     def test_ip_clean_verdict(self):
         r = self._make(IOCType.IP)
+        r.sources["abuseipdb"] = {}
         r.abuse_score = 0
         r.set_verdict()
         assert r.verdict == "Clean"
@@ -183,6 +184,7 @@ class TestEnrichmentResult:
 
     def test_domain_clean(self):
         r = self._make(IOCType.DOMAIN)
+        r.sources["virustotal"] = {}
         r.malicious_votes = 0
         r.suspicious_votes = 0
         r.set_verdict()

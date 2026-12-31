@@ -27,10 +27,12 @@ from typing import Any, Iterator, Optional
 
 import requests
 
+from src import __version__
 from src.utils.security import bounded_response_bytes, redact_secrets, validate_https_endpoint
 
 MAX_EXPORT_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_EXPORT_REQUEST_BYTES = 10 * 1024 * 1024
+MAX_BATCH_BYTES = 5 * 1024 * 1024
 
 
 @dataclass
@@ -73,7 +75,7 @@ class BaseExporter(ABC):
         self.logger = logging.getLogger(f"threatlens.export.{self.name}")
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers.update({"User-Agent": "ThreatLens/2.2"})
+        self.session.headers.update({"User-Agent": f"ThreatLens/{__version__}"})
 
     @abstractmethod
     def send_batch(self, events: list[dict]) -> ExportResult:
@@ -155,6 +157,16 @@ class BaseExporter(ABC):
             time.sleep(self.backoff_seconds * (2 ** (attempt - 1)))
 
     @staticmethod
-    def chunk(items: list[Any], size: int) -> Iterator[list[Any]]:
-        for start in range(0, len(items), size):
-            yield items[start:start + size]
+    def chunk(items: list[Any], size: int, max_bytes: int = MAX_BATCH_BYTES) -> Iterator[list[Any]]:
+        """Split into batches limited in number and in serialized size."""
+        batch: list[Any] = []
+        used = 0
+        for item in items:
+            length = len(json.dumps(item, default=str).encode("utf-8")) + 200  # with its envelope
+            if batch and (len(batch) >= size or used + length > max_bytes):
+                yield batch
+                batch, used = [], 0
+            batch.append(item)
+            used += length
+        if batch:
+            yield batch

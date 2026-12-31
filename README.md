@@ -6,14 +6,14 @@
 [![Awesome](https://awesome.re/badge.svg)](https://github.com/jivoi/awesome-osint)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-192%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-612%20passed-brightgreen.svg)](tests/)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF.svg)](.github/workflows/security.yml)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#-contributing)
 [![Maintained](https://img.shields.io/badge/maintained-yes-success.svg)](#)
 
   <br>
 
-  <p><b>Investigate IPs, domains, hashes, and CVEs across 6 free threat intel APIs — without switching between browser tabs.</b></p>
+  <p><b>Investigate IPs, domains, hashes, and CVEs across 8 free threat intel sources — without switching between browser tabs.</b></p>
 
   <p>
     <a href="#-quick-start"><b>Quick Start</b></a> ·
@@ -35,7 +35,7 @@
 
 ## 📖 Overview
 
-**ThreatLens** is a single command-line tool that unifies threat intelligence lookups across the most trusted free OSINT sources. Instead of pasting an IP into five different websites, ThreatLens queries them all in parallel, normalizes the results, and gives you a clear verdict — in the terminal, or in a polished, color-coded Excel/JSON/CSV report.
+**ThreatLens** is a single command-line tool that unifies threat intelligence lookups across the most trusted free OSINT sources. Instead of pasting an IP into five different websites, ThreatLens queries them all in one run, normalizes the results, and gives you a clear verdict — in the terminal, or in a polished, color-coded Excel/JSON/CSV report.
 
 Built for SOC analysts, incident responders, threat hunters, and anyone who wants fast, reliable IOC enrichment without leaving the shell.
 
@@ -72,11 +72,13 @@ Built for SOC analysts, incident responders, threat hunters, and anyone who want
 | 🎯 **IOC Types** | IP, Domain, URL, File Hash (MD5 / SHA1 / SHA256), CVE |
 | 🔌 **Integrated APIs** | AbuseIPDB, VirusTotal, AlienVault OTX, Shodan, URLScan.io, NVD, **CISA KEV**, **EPSS** |
 | 📄 **Log Parsing** | Auto-extract IOCs from plain text/log files, plus native support for **Zeek**, **Suricata `eve.json`**, **Sysmon (JSON)**, and generic **JSONL** |
-| 🧭 **CVE Decision Cards** | Deterministic, explainable **Patch / Isolate / Monitor / Not affected** recommendation per CVE, driven by CISA KEV, EPSS, CVSS, and correlated asset exposure |
+| 🧭 **CVE Decision Cards** | Deterministic, explainable **Patch / Isolate / Monitor / Not affected** recommendation per CVE, or **Undetermined** when a source did not answer, driven by CISA KEV, EPSS, CVSS, and correlated asset exposure |
 | 🗂️ **Asset Inventory** | Import a CSV of hosts/IPs with criticality and internet-facing status; correlated against CVE results |
 | 📤 **SIEM Export** | Opt-in export to **Splunk HEC**, **Elastic `_bulk`**, and **Microsoft Sentinel** (modern Logs Ingestion API) |
 | 🧾 **Evidence Packs** | ZIP export of an investigation with a SHA-256 manifest for basic chain-of-custody |
 | 📊 **Reports** | Excel (color-coded), JSON, CSV |
+| 🕒 **Evidence Dates** | When each source last scanned or received a report about an IOC, with a warning when the evidence is outdated |
+| 🛡 **Engines Behind the Verdict** | Names the VirusTotal engines that flagged an IOC, and warns when no other source supports the verdict |
 | 💾 **Local Cache** | SQLite cache with configurable TTL — skip re-querying known IOCs, plus a cached CISA KEV feed (24h TTL) |
 | 🔐 **Privacy Controls** | Standard, passive, approved-provider-only, and local-only modes; sensitive URL query parameters are removed before external lookups |
 | 👁️ **IOC Watchlist** | Local SQLite watchlist with expiry, manual scans, and change tracking for verdict and risk signals |
@@ -85,7 +87,7 @@ Built for SOC analysts, incident responders, threat hunters, and anyone who want
 | 🔒 **Lockfile** | `requirements.lock` with SHA-256 hashes for reproducible installs |
 | 💻 **CLI Experience** | Rich progress bars, colored tables, and a clean verdict summary |
 | 🧩 **Architecture** | Modular enrichers/parsers/exporters, typed models, strict separation of concerns |
-| ✅ **Tested** | 192 unit & integration tests with `pytest`; CI via GitHub Actions |
+| ✅ **Tested** | 612 unit & integration tests with `pytest`; CI via GitHub Actions |
 | ⚡ **Resilient** | One failing API or SIEM destination never blocks the others — errors are isolated and logged |
 
 ---
@@ -113,6 +115,8 @@ python main.py -i 45.33.32.156
 ```bash
 pip install --require-hashes -r requirements.lock
 ```
+
+Python 3.10 or newer is recommended. ThreatLens still runs on 3.9, but some dependencies no longer publish security fixes for it.
 
 ---
 
@@ -183,7 +187,7 @@ python main.py -c CVE-2021-44228 --apis nvd --format json
 python main.py -i 8.8.8.8 -v
 ```
 
-</td><td>Full request/response logging for troubleshooting</td></tr>
+</td><td>More detail about what ThreatLens does; configured keys are never printed</td></tr>
 <tr><td>
 
 ```bash
@@ -219,22 +223,23 @@ python main.py -i 45.33.32.156 --evidence-pack
 | Flag | Description |
 |---|---|
 | `-i, --ip` | IP address(es) to investigate |
-| `-d, --domain` | Domain(s) to investigate |
+| `-d, --domain` | Domain(s) or URL(s) to investigate; `evil[.]com` and `hxxps://` are understood |
 | `-s, --hash` | File hash(es) — MD5 / SHA1 / SHA256 |
 | `-c, --cve` | CVE ID(s), e.g. `CVE-2021-44228` |
-| `--file` | Path to a log/text file to auto-extract IOCs from |
+| `-f, --file` | Path to a log/text file to auto-extract IOCs from |
 | `--log-format` | Format of `--file`: `auto` (default) \| `text` \| `zeek` \| `suricata` \| `sysmon` \| `jsonl` |
 | `--apis` | Restrict enrichment to a specific set of APIs (now includes `cisa_kev`, `epss`) |
 | `--format` | Output format: `excel` (default) \| `json` \| `csv` \| `all` |
 | `--output` | Directory to save reports (default: `./output`) |
 | `--no-report` | Print results to terminal only; investigation history may still be stored |
-| `--import-assets` | Import an asset inventory CSV (hostname/ip, criticality, internet_facing, owner, product) |
-| `--decision-cards` | Produce a Patch/Isolate/Monitor/Not-affected card for every CVE result |
+| `--import-assets` | Import an asset inventory CSV (hostname/ip, criticality, internet_facing, owner, product, os, components); works with or without IOCs |
+| `--decision-cards` | Produce a Patch/Isolate/Monitor/Not-affected card for every CVE result, on screen and in every report |
 | `--export` | Send results to one or more SIEM destinations: `splunk` \| `elastic` \| `sentinel` (opt-in, must be configured in `config/keys.env`) |
-| `--export-insecure-tls` | Disable TLS verification for SIEM export (testing only; logs a loud warning) |
+| `--export-insecure-tls` | Disable TLS verification for Splunk and Elastic export (testing only; logs a loud warning) |
 | `--evidence-pack` | Package the investigation into a SHA-256-manifested ZIP |
 | `--cache-path` | SQLite path for local cache (default: `.threatlens/investigations.db`) |
 | `--cache-ttl` | Cache lifetime in seconds (default: 3600) |
+| `--stale-after DAYS` | Report provider evidence older than this as outdated (1-3650; default: 90) |
 | `--no-cache` | Bypass IOC-result and provider-feed caches; history and asset inventory are unaffected |
 | `--no-history` | Do not save this run to local investigation history |
 | `--privacy-mode` | External lookup policy: `standard` \| `passive` \| `approved-only` \| `local-only` |
@@ -256,9 +261,15 @@ python main.py -i 45.33.32.156 --evidence-pack
 | `--history-prune-days DAYS` | Explicitly delete investigations older than the requested age (1-36500 days) |
 | `--max-requests` | Cap on external API calls per run (default: 250) |
 | `--max-iocs` | Maximum unique IOCs per run (default: 1000) |
-| `--allow-private-iocs` | Allow private/loopback IPs (disabled by default) |
-| `--delay` | Delay between API calls, for rate-limit tuning |
+| `--allow-private-iocs` | Allow private/loopback IPs and internal names such as `host.local`, also from `--file` (disabled by default; they are sent to the providers) |
+| `--delay` | Delay between API calls, for rate-limit tuning (default: 0.5 seconds) |
+| `--timeout` | HTTP request timeout in seconds (default: 10) |
+| `--max-file-size-mb` | Maximum log file size in MiB (default: 10; maximum: 100) |
+| `--config FILE` | Path to the keys file (default: `config/keys.env`) |
 | `-v, --verbose` | Enable debug logging |
+| `--version` | Show the version |
+
+The exit status is `0` only when everything requested was done. A failed asset import, a report or export that could not be written, or a scan that no source answered gives `1`. Options that would be ignored are refused.
 
 </details>
 
@@ -269,11 +280,26 @@ python main.py -i 45.33.32.156 --evidence-pack
 ThreatLens can go beyond IOC lookups into lightweight CVE triage and log ingestion:
 
 - **CISA KEV + EPSS** enrich every CVE result alongside NVD's CVSS score. The KEV catalog (~1,600+ entries) is downloaded once and cached locally for 24h instead of being re-fetched per CVE; EPSS scores are batch-fetched for all CVEs in a run.
-- **CVE Decision Cards** (`--decision-cards`) turn that data into one of **Patch / Isolate / Monitor / Not affected**, using an explicit, auditable rule table (not a black-box score) — every card includes the reasons behind it. A CISA KEV listing is a hard floor: it is never downgraded to "Monitor".
-- **Asset Inventory** (`--import-assets assets.csv`) lets the decision logic factor in whether an affected product is actually running anywhere, and whether that asset is internet-facing and business-critical. Required CSV columns: a hostname/ip column plus `criticality` (`critical`/`high`/`medium`/`low`); optional: `internet_facing`, `owner`, `product`. Matching is a best-effort heuristic (see the code docstrings for its documented limits) — treat "Not affected" as "no match found," not an absolute guarantee.
-- **Log parsers**: `--file` now accepts `--log-format zeek|suricata|sysmon|jsonl` (or `auto`-detects) for Zeek TSV logs, Suricata `eve.json`, JSON-exported Sysmon events, and generic JSON-Lines logs — all streamed line-by-line with size/row limits, so a single malformed line never aborts the scan.
+- **CVE Decision Cards** (`--decision-cards`) turn that data into one of **Patch / Isolate / Monitor / Not affected**, using an explicit, auditable rule table (not a black-box score) — every card includes the reasons behind it. A CISA KEV listing is a hard floor: it is never downgraded to "Monitor". An EPSS probability of 50% or more gives "Patch". When CISA KEV or NVD did not answer, the card says **Undetermined** instead of advising to wait.
+- **Asset Inventory** (`--import-assets assets.csv`) lets the decision logic factor in whether an affected product is actually running anywhere, and whether that asset is internet-facing and business-critical. Required CSV columns: a hostname/ip column plus `criticality` (`critical`/`high`/`medium`/`low`); optional: `internet_facing`, `owner`, `product`, `os`, `components`. Comma, semicolon and tab separators, UTF-8 and UTF-16 are read; other columns are ignored and named. A missing criticality or exposure is kept as unknown. Rows that cannot be imported are listed with the reason, and rule out "Not affected" until they are fixed. Matching is a best-effort heuristic (see the code docstrings for its documented limits) — treat "Not affected" as "no match found," not an absolute guarantee. It is returned only when every asset has product data and none of it resembles an affected product or shares its vendor or product family; otherwise the card says what is missing or which hosts to verify. Separate several products in one cell with `;`. Versions are not compared; a card that finds the product says so.
+- **Bundled components**: an application's name does not reveal the libraries inside it. List them in the `components` column (or write `none`). Until then, a CVE in commonly bundled software such as Log4j or OpenSSL is reported as "not checked" for that asset, never as "Not affected". For exact matching, use CPE names in either column.
+
+  ```csv
+  hostname,criticality,internet_facing,product,components
+  shop1,critical,yes,Spring Boot,log4j-core 2.14.1; jackson-databind
+  proxy1,high,yes,cpe:2.3:a:f5:nginx:1.24.0,none
+  ```
+
+- **`Clean` needs evidence**: a verdict is `Clean` only when AbuseIPDB or VirusTotal answered without findings. Silence from OTX, URLScan.io or Shodan gives `Unknown`.
+- **`Malicious` needs more than one or two engines**: an IP, domain or URL is `Malicious` with at least 3 VirusTotal detections, an AbuseIPDB score of 75 or higher, or a malicious URLScan.io verdict. One or two detections give `Suspicious`. A file is `Malicious` when at least 10 engines, or half of them, detect it.
+- **Every source is always asked**: a bad answer from one does not skip the others, so nothing that contradicts or confirms it is missed. A source that fails is named with the reason (rate limited, key rejected, timed out), and an answer with a missing source is not cached.
+- **CVSS**: NIST's own score is used when there is one, otherwise the highest that NVD publishes. When someone else rates the CVE higher, the result says so.
+- **Confidence** counts only the sources that support the verdict; each one with outdated evidence lowers it. An `Unknown` verdict has a confidence of 0.
+- **Evidence dates**: a fresh lookup can return an old scan. The *Evidence Dates* table shows when each source last scanned the indicator or received a report about it. Evidence older than 90 days (`--stale-after DAYS`) is marked ⚠ and lowers the confidence score; the verdict stays, with a warning when nothing newer supports it. Detections of a file do not expire. VirusTotal's date is that of its last scan: a single engine's entry can be older.
+- **VirusTotal alone**: the engines that flagged an indicator are listed by name, so you can check them. When an IP, domain or URL is suspicious or malicious and no other source recently supports it, the result says that only VirusTotal does, because an engine's entry may be left over from an earlier owner. The verdict and the confidence score do not change.
+- **Log parsers**: `--file` now accepts `--log-format zeek|suricata|sysmon|jsonl` (or `auto`-detects) for Zeek TSV logs, Suricata `eve.json`, JSON-exported Sysmon events, and generic JSON-Lines logs — all streamed line-by-line with size/row limits, so a single malformed line never aborts the scan. Defanged indicators (`hxxp://evil[.]com`), IPv6 and UTF-16 files are understood. Names that look like files (`run.sh`) are skipped and listed.
 - **SIEM export** (`--export splunk elastic sentinel`) is fully opt-in and only activates for destinations with complete credentials in `config/keys.env`. Sentinel uses the modern **Logs Ingestion API** (Entra ID app registration → Data Collection Endpoint/Rule), not the deprecated HTTP Data Collector API.
-- **Evidence packs** (`--evidence-pack`) bundle the investigation's results (and decision cards/matched assets, if produced) into a ZIP with a `manifest.json` recording a SHA-256 hash of every file inside.
+- **Evidence packs** (`--evidence-pack`) bundle the investigation's results (and decision cards with the assets concerned, if produced) into a ZIP with a `manifest.json` recording a SHA-256 hash of every file inside.
 
 ---
 
@@ -281,8 +307,8 @@ ThreatLens can go beyond IOC lookups into lightweight CVE triage and log ingesti
 
 - `--privacy-mode passive` uses the configured read-only provider lookups. `--privacy-mode approved-only --approved-apis ...` restricts lookups to the named providers; only providers both approved and selected with `--apis` are used.
 - `--privacy-mode local-only` disables external requests and uses unexpired local enrichment cache entries when available. A cache miss is reported as `Unknown`.
-- URL query parameters with names associated with credentials or tokens are stripped from external lookups. The original IOC remains local for display and reports. Use `--privacy-preview` to review the original value, sanitized value, provider, and destination before the scan continues.
-- `--watchlist-add` stores supplied IOCs locally for 90 days by default (`--watchlist-ttl-days` changes this). `--watchlist-list` and `--watchlist-remove TYPE:VALUE` manage entries; `--watchlist-scan` bypasses IOC-result cache and compares fresh results with the last stored observation.
+- URL query parameters with names associated with credentials or tokens are stripped from external lookups. The original stays in the local database; reports, SIEM exports and evidence packs contain the sanitized value. `--privacy-preview` lists the original value, sanitized value, provider, and destination before the lookups start; it does not wait for a confirmation. To review without sending anything, add `--privacy-mode local-only`.
+- `--watchlist-add` stores supplied IOCs locally for 90 days by default (`--watchlist-ttl-days` changes this). `--watchlist-list` and `--watchlist-remove TYPE:VALUE` manage entries; `--watchlist-scan` bypasses IOC-result cache and compares fresh results with the last stored observation, showing old and new values. A source that did not answer is named and its last known values are kept, so an outage is never reported as a change.
 - Watchlist membership and observations are local SQLite data. `--no-history` prevents a watchlist scan from saving its observation, so its next persisted scan compares with the last saved observation. `--no-cache` bypasses both IOC-result and provider-feed caches.
 
 ```bash
@@ -302,7 +328,7 @@ python main.py --history-search example.com --history-type Domain --history-afte
 python main.py --history-ioc IP:8.8.8.8
 ```
 
-The watchlist stores IOC values and change snapshots in the local database. Protect the database file according to your incident-response data-handling policy.
+The watchlist stores IOC values and change snapshots in the local database. The file is readable only by its owner on Linux and macOS. Protect it according to your incident-response data-handling policy.
 
 ### Local investigation memory
 
@@ -319,26 +345,27 @@ python main.py --history-search example --history-type Domain --history-after 20
 python main.py --history-ioc Domain:example.com
 
 # Export matching observations as redacted JSON to a new file
-python main.py --history-export output/history.json --history-type IP
+python main.py --history-export history.json --history-type IP
 
 # Remove one investigation by ID, or explicitly prune records older than a retention window
 python main.py --history-delete 00000000-0000-0000-0000-000000000000
 python main.py --history-prune-days 365
 ```
 
-History search is local and does not contact providers. IOC “relatedness” means the IOCs appeared in the same saved investigation; it does not assert that they belong to the same campaign. Search/export are capped at 500 observations per operation. Exports redact configured credentials and sensitive URL query parameters, require a new filename, and do not overwrite existing files. Deletion and pruning remove investigation records and their search index entries, but do not clear the enrichment cache, watchlist, or asset inventory.
+History search is local and does not contact providers. IOC “relatedness” means the IOCs appeared in the same saved investigation; it does not assert that they belong to the same campaign. Search/export are capped at 500 observations per operation; a message says when more matched. Exports redact configured credentials and sensitive URL query parameters, require a new filename, and do not overwrite existing files. Deletion and pruning remove investigation records and their search index entries, but do not clear the enrichment cache, watchlist, or asset inventory.
 
 ## 🏗️ Architecture
 
 ```
-threat_intel_tool/
+threatlens/
 ├── main.py                      # CLI entry point & argument parser
 ├── requirements.txt             # Runtime dependencies
 ├── requirements-dev.txt         # Dev/CI tooling (ruff, bandit, pip-audit, pip-tools)
 ├── requirements.lock            # Pinned lockfile with SHA-256 hashes
 ├── pytest.ini                   # pytest configuration (marks, etc.)
 ├── config/
-│   └── keys.env                 # API keys (copy from keys.env.example)
+│   ├── keys.env.example         # Template with every setting
+│   └── keys.env                 # Your API keys (copy of the template, never committed)
 ├── output/                      # Generated reports land here
 ├── src/
 │   ├── engine.py                # Main orchestrator (collect → enrich → decide → report → export)
@@ -378,11 +405,15 @@ threat_intel_tool/
 │   ├── reporters/
 │   │   ├── excel_reporter.py    # Color-coded Excel reports
 │   │   ├── other_reporters.py   # JSON & CSV output
+│   │   ├── files.py             # Report names that never overwrite an earlier report
+│   │   ├── history.py           # Local history tables
 │   │   └── terminal_display.py  # Rich terminal tables
 │   └── utils/
 │       ├── config.py            # API key loader & runtime config
 │       ├── logger.py            # Rich logging setup
 │       ├── banner.py            # ASCII banner
+│       ├── dates.py             # Provider timestamps & evidence age
+│       ├── tlds.py              # Top-level domains (IANA)
 │       ├── quota.py             # Per-run request budget (thread-safe)
 │       └── security.py         # IOC validation, formula neutralisation, secret redaction
 └── tests/
@@ -398,16 +429,21 @@ threat_intel_tool/
     ├── test_exporters.py               # Splunk/Elastic/Sentinel exporters — mocked HTTP
     ├── test_investigation_history.py   # Search, filters, timelines, related IOCs, export, deletion, retention
     ├── test_evidence_pack.py           # Evidence pack ZIP + manifest integrity
+    ├── test_lookup_reliability.py      # Provider failures, limits, scores, key redaction
+    ├── test_log_extraction.py          # What is and is not an IOC, hostile lines, encodings, log shapes
+    ├── test_asset_exposure.py          # Missing or differently written inventory data
+    ├── test_output_and_storage.py      # Every output, exports, database, offline runs of the real program
+    ├── test_live_providers.py          # Real provider responses, using your keys (opt-in, --run-e2e)
     └── test_cli_e2e.py                 # Full CLI run against real NVD API (opt-in, --run-e2e)
 ```
 
 **Design principles**
 
-- **Pluggable enrichers** — adding a new intel source only requires a new file in `src/enrichers/` that subclasses `BaseEnricher`. No changes needed elsewhere.
+- **Pluggable enrichers** — a new intel source is one file in `src/enrichers/` that subclasses `BaseEnricher`, plus its entry in `src/enrichers/registry.py`, `src/utils/config.py` and the `--apis` choices in `main.py`.
 - **Typed IOCs** — IOC types are enums, not raw strings, catching mistakes at development time instead of runtime.
 - **Safe HTTP client** — `BaseEnricher.get()` enforces HTTPS-only, host allow-listing, redirect blocking, 429/Retry-After handling, and request budget capping in one place.
 - **CI/CD-friendly config** — keys are read from `config/keys.env` with a fallback to system environment variables.
-- **Per-enricher rate limiting** — configurable delay (`--delay`) keeps you within each API's free-tier limits.
+- **Per-enricher rate limiting** — published limits (NVD: 5 requests per 30 seconds without a key) are respected up front, other limits are waited out, and `--delay` adds a pause between calls.
 - **Fault isolation** — every enricher error is caught, logged, and stored in `result.errors`; a single failing API never brings down the whole scan.
 - **Spreadsheet safety** — all values written to Excel and CSV are neutralised against formula-injection (`=`, `+`, `-`, `@` prefixes).
 
@@ -421,26 +457,29 @@ threat_intel_tool/
 | [VirusTotal](https://www.virustotal.com/gui/join-us) | Free | 4 req/min · 500 req/day |
 | [AlienVault OTX](https://otx.alienvault.com) | Free | Unlimited (public feed) |
 | [Shodan](https://account.shodan.io/register) | Free | Limited lookups |
-| [URLScan.io](https://urlscan.io/user/signup) | Free | 5,000 req/day (search is free) |
-| [NVD / NIST](https://nvd.nist.gov/developers/request-an-api-key) | Optional | No key required |
+| [URLScan.io](https://urlscan.io/user/signup) | Free | Key required to read scan verdicts; two requests per lookup |
+| [NVD / NIST](https://nvd.nist.gov/developers/request-an-api-key) | Optional | No key required; a free key makes scans of many CVEs about 10 times faster |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Not needed | Free, no key |
 | [FIRST.org EPSS](https://www.first.org/epss/) | Not needed | Free, no key |
 
-SIEM export destinations (also read from `config/keys.env`, all optional and opt-in via `--export`): `SPLUNK_HEC_URL` / `SPLUNK_HEC_TOKEN` / `SPLUNK_ALLOWED_HOSTS`, `ELASTIC_URL` / `ELASTIC_API_KEY` / `ELASTIC_ALLOWED_HOSTS`, and `SENTINEL_TENANT_ID` / `SENTINEL_CLIENT_ID` / `SENTINEL_CLIENT_SECRET` / `SENTINEL_DCE_ENDPOINT` / `SENTINEL_DCR_IMMUTABLE_ID` / `SENTINEL_STREAM_NAME`. The Splunk and Elastic allow-list variables are required comma-separated exact DNS names or IP addresses; wildcards are rejected.
+SIEM export destinations (also read from `config/keys.env`, all optional and opt-in via `--export`): `SPLUNK_HEC_URL` / `SPLUNK_HEC_TOKEN` / `SPLUNK_ALLOWED_HOSTS`, `ELASTIC_URL` / `ELASTIC_API_KEY` / `ELASTIC_ALLOWED_HOSTS`, and `SENTINEL_TENANT_ID` / `SENTINEL_CLIENT_ID` / `SENTINEL_CLIENT_SECRET` / `SENTINEL_DCE_ENDPOINT` / `SENTINEL_DCR_IMMUTABLE_ID` / `SENTINEL_STREAM_NAME`. The Splunk and Elastic allow-list variables are required comma-separated exact DNS names or IP addresses; wildcards are rejected. `SPLUNK_HEC_URL` may be the server address or the full collector address. Events carry `@timestamp` (the time of the lookup) and `investigation_id`.
 
 ---
 
 ## 🧪 Testing
 
 ```bash
+# Install the test tools
+pip install -r requirements-dev.txt
+
 # Run all unit and integration tests (no network required)
-pytest tests/ -v --ignore=tests/test_cli_e2e.py
+pytest tests/ -v
 
 # With coverage report
-pytest tests/ -v --ignore=tests/test_cli_e2e.py --cov=src --cov-report=term-missing
+pytest tests/ -v --cov=src --cov-report=term-missing
 
-# Run the end-to-end CLI test (makes a real NVD request)
-pytest tests/test_cli_e2e.py --run-e2e -v
+# Run the checks against the real providers
+pytest tests/test_cli_e2e.py tests/test_live_providers.py --run-e2e -v
 ```
 
 ### What's tested
@@ -453,14 +492,24 @@ pytest tests/test_cli_e2e.py --run-e2e -v
 | `test_vuln_intel_enrichers.py` | CISA KEV feed caching/TTL, EPSS batch prefetching, missing/unexpected-field tolerance |
 | `test_cve_decision.py` | Every Patch/Isolate/Monitor/Not-affected branch, the KEV hard-floor rule, and validation |
 | `test_asset_importer.py` | Column validation, formula neutralisation, size/row DoS limits, storage persistence |
-| `test_asset_correlation.py` | Product-token matching, criticality/exposure aggregation, "no product data" vs "not matched" |
+| `test_asset_correlation.py` | Product names as people write them, CPE names, bundled components, exposure aggregation, "not checked" vs "not affected" |
 | `test_log_parsers.py` | Zeek TSV, Suricata `eve.json`, Sysmon JSON, generic JSONL — malformed-line tolerance, private-IP rejection, oversized-line limits |
 | `test_exporters.py` | Splunk/Elastic/Sentinel — mocked HTTP, allow-list enforcement, secret redaction, retry/backoff, dispatcher fault isolation |
 | `test_provider_response_validation.py` | Mocked provider payloads — response field allow-lists, bounded scores, CVE validation, and EPSS batch limits |
 | `test_security_controls.py` | URL/host allow-lists, bounded HTTP bodies, IOC rules, spreadsheet formula safety, and secret redaction |
+| `test_provider_signals.py` | How provider signals combine: no source erases another, OTX pulses are weak evidence, silence is not a clean verdict |
+| `test_evidence_dates.py` | Provider date formats, outdated evidence and confidence, `--stale-after`, and dates in every output |
+| `test_virustotal_engines.py` | Names of the flagging engines, the VirusTotal-only warning, and both in every output |
+| `test_engine_actions.py` | Failed asset imports keep the previous inventory, rejected watchlist removals fail, outdated cached verdicts are not reused |
+| `test_project_metadata.py` | One version constant, a changelog section for it, and a complete key template without values |
 | `test_watchlist.py` | Watchlist input validation, expiry, duplicate handling, and storage limits |
 | `test_investigation_history.py` | History search/filtering, legacy indexing, IOC timelines and co-occurrence, redacted export, deletion, and retention |
 | `test_evidence_pack.py` | ZIP contents, SHA-256 manifest integrity, secret redaction in packaged data |
+| `test_lookup_reliability.py` | Each kind of provider failure, rate limits, CVSS selection, key redaction in logs and tracebacks, refused internal names |
+| `test_log_extraction.py` | What is and is not an IOC, hostile lines in linear time, Windows encodings, Sysmon/Suricata/Zeek export shapes |
+| `test_asset_exposure.py` | Missing or differently written inventory data never reads as "Not affected"; inventory file formats |
+| `test_output_and_storage.py` | 80-column output, report contents, partial SIEM failures, database safety, watchlist outages, and offline runs of the real program |
+| `test_live_providers.py` | Opt-in check of every provider's real responses with the keys in `config/keys.env` (`--run-e2e`); providers without a key are skipped |
 | `test_cli_e2e.py` | Full subprocess run: `python main.py -c CVE-2021-44228 --apis nvd --format json` → exit 0, valid JSON, correct verdict |
 
 ---
@@ -473,16 +522,16 @@ pytest tests/test_cli_e2e.py --run-e2e -v
 | Host allow-list | Enrichers use exact provider hosts; Splunk/Elastic require an independent exact host allow-list, and Sentinel restricts its ingestion domain and Entra login host |
 | Redirect blocking | All requests use `allow_redirects=False`; provider sessions ignore ambient proxy and netrc settings |
 | Bounded HTTP | Provider and exporter responses are streamed with byte limits; JSON structure, nesting, collection sizes, and accepted fields are bounded |
-| 429 / Retry-After | Single automatic retry respecting the `Retry-After` header (capped at 15 s); exporters retry with capped exponential backoff |
+| 429 / Retry-After | Two retries respecting the `Retry-After` header (capped at 60 s), then the provider is left alone for a minute; exporters retry with capped exponential backoff |
 | Request budget | `--max-requests` hard-caps total API calls per run |
 | API-key / secret redaction | Configured secrets and credential-like URL values are removed from logs, reports, SIEM exports, and evidence packs |
 | Formula injection | Excel/CSV values are neutralised with `spreadsheet_value()`, including formulas preceded by whitespace |
 | IOC validation | Every CLI-, log-, and CSV-supplied IOC/value is validated and normalised before use |
-| Private IP guard | Private/loopback addresses are rejected by default (`--allow-private-iocs` to override) |
-| CSV/log parsing | Explicit CSV headers and IOC formats are allow-listed; logs stream line-by-line with file, line, row, and IOC caps. No `eval`, `exec`, or `pickle.loads` is used |
+| Private IP guard | Private/loopback addresses and internal host names (`.local`, `.lan`, `.corp`, ...) are rejected by default (`--allow-private-iocs` to override) |
+| CSV/log parsing | Only known CSV columns are read and IOC formats are allow-listed; patterns run in linear time; logs stream line-by-line with file, line, row, and IOC caps. No `eval`, `exec`, or `pickle.loads` is used |
 | SQLite | Values are passed as bound SQL parameters; watchlist records and observations have fixed capacity limits |
-| Error handling | User-facing failures are generic; diagnostic details are redacted before logging |
-| TLS verification | Always on for SIEM export unless explicitly disabled with `--export-insecure-tls`, which logs a loud warning |
+| Error handling | Failures say what went wrong; configured secrets are removed from messages, logs and tracebacks |
+| TLS verification | Always on for providers and Microsoft Sentinel, and for Splunk and Elastic export unless explicitly disabled with `--export-insecure-tls`, which logs a loud warning |
 | Deterministic decisions | CVE Decision Cards are an explicit rule table, not an LLM call or opaque score, so every recommendation is auditable |
 | Chain of custody | Evidence packs record a SHA-256 hash of every packaged file in `manifest.json` |
 | Dependency audit | `pip-audit` runs in CI; `requirements.lock` pins all hashes for reproducible installs |
@@ -515,7 +564,7 @@ pytest tests/test_cli_e2e.py --run-e2e -v
 └──────────────────┴──────────┴──────┴──────────────┘
 ```
 
-**Excel Report:** Multi-sheet workbook with color-coded verdicts (🔴 malicious · 🟡 suspicious · 🟢 clean), saved to `output/ThreatLens_Report_<timestamp>.xlsx`
+**Excel Report:** Multi-sheet workbook with color-coded verdicts (🔴 malicious · 🟡 suspicious · 🟢 clean), saved to `output/ThreatLens_Report_<UTC time>_<investigation>.xlsx`. Earlier reports are never overwritten
 
 ---
 
@@ -558,7 +607,7 @@ Contributions are welcome and appreciated!
 1. Fork the repository
 2. Create a feature branch: `git checkout -b feature/my-feature`
 3. Add tests for any new behavior
-4. Make sure `pytest tests/ -v --ignore=tests/test_cli_e2e.py` passes and `ruff check .` is clean
+4. Make sure `pytest tests/ -v` passes and `ruff check .` is clean
 5. Open a pull request with a clear description of the change
 
 New enrichers, bug fixes, documentation improvements, and test coverage are all great first contributions — see [Architecture](#️-architecture) for how enrichers are structured.

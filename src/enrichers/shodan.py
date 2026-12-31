@@ -7,7 +7,12 @@ https://developer.shodan.io/api
 
 from src.models import IOC, IOCType, EnrichmentResult
 from src.enrichers.base import BaseEnricher
-from src.utils.security import allowlisted_object, api_country, api_cve_list, api_hostname_list, api_integer, api_string_list, api_text
+from src.utils.dates import api_timestamp
+from src.utils.security import allowlisted_object, api_asn, api_country, api_cve_list, api_hostname_list, api_integer, api_string_list, api_text
+
+_FIELDS = frozenset({
+    "ports", "tags", "org", "asn", "vulns", "country_code", "os", "hostnames", "last_update",
+})
 
 
 class ShodanEnricher(BaseEnricher):
@@ -27,32 +32,28 @@ class ShodanEnricher(BaseEnricher):
         data = self.get(
             f"{self.BASE_URL}/{ioc.value}",
             params={"key": self.api_key},
+            only=_FIELDS,  # leaves out the banners, which can be very large
         )
 
         if not data:
-            result.errors[self.name] = "No data"
-            return result
+            return self.fail(result, "No data")
 
-        data = allowlisted_object(
-            data,
-            {"ports", "tags", "org", "asn", "vulns", "country_code", "os", "hostnames"},
-        )
+        data = allowlisted_object(data, set(_FIELDS))
 
         raw_ports = data.get("ports")
         if not isinstance(raw_ports, list):
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+            return self.fail(result, "Provider response did not match the supported schema")
         result.open_ports = [
             safe_port for raw_port in raw_ports[:4096]
             if (safe_port := api_integer(raw_port, minimum=1, maximum=65535)) is not None
         ] if isinstance(raw_ports, list) else []
         result.shodan_tags = api_string_list(data.get("tags"), max_items=100, max_length=128)
         result.organization = api_text(data.get("org"), max_length=512) or result.organization
-        result.asn = api_text(data.get("asn"), max_length=32) or result.asn
+        result.asn = api_asn(data.get("asn")) or result.asn
 
         # Vulnerabilities reported by Shodan
-        vulns = data.get("vulns", {})
-        result.shodan_vulns = api_cve_list(list(vulns) if isinstance(vulns, dict) else [])
+        vulns = data.get("vulns")  # a list of IDs, or an object keyed by ID
+        result.shodan_vulns = api_cve_list(list(vulns) if isinstance(vulns, (dict, list)) else [], max_items=1_000)
 
         if not result.country:
             result.country = api_country(data.get("country_code"))
@@ -65,6 +66,10 @@ class ShodanEnricher(BaseEnricher):
             "os": api_text(data.get("os"), max_length=256),
             "hostnames": api_hostname_list(data.get("hostnames"), max_items=100),
         }
+
+        scanned_at = api_timestamp(data.get("last_update"))
+        if scanned_at:
+            result.evidence_dates[self.name] = scanned_at
 
         # Merge hostnames
         existing = set(result.hostnames)

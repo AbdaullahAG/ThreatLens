@@ -19,7 +19,7 @@ from typing import Optional
 
 from src.models import IOC, IOCType, EnrichmentResult
 from src.enrichers.base import BaseEnricher
-from src.utils.security import allowlisted_object, api_cve, api_text
+from src.utils.security import allowlisted_object, api_cve, api_paragraph, api_text
 
 FEED_NAME = "cisa_kev"
 
@@ -34,6 +34,11 @@ class CISAKEVEnricher(BaseEnricher):
     # Default TTL used only when no store/config TTL is supplied.
     default_ttl_seconds = 24 * 60 * 60
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._catalog: Optional[dict[str, dict]] = None  # kept for this run
+        self._loaded = False
+
     def is_available(self) -> bool:
         return True  # Free, no key required
 
@@ -43,8 +48,7 @@ class CISAKEVEnricher(BaseEnricher):
 
         catalog = self._load_catalog()
         if catalog is None:
-            result.errors[self.name] = "CISA KEV catalog unavailable"
-            return result
+            return self.fail(result, "CISA KEV catalog unavailable")
 
         entry = catalog.get(ioc.value.upper())
         if entry is None:
@@ -75,13 +79,19 @@ class CISAKEVEnricher(BaseEnricher):
 
     def _load_catalog(self) -> Optional[dict[str, dict]]:
         """Return a dict keyed by CVE ID, using the local cache when fresh."""
+        if not self._loaded:
+            self._loaded = True
+            self._catalog = self._fetch_catalog()
+        return self._catalog
+
+    def _fetch_catalog(self) -> Optional[dict[str, dict]]:
         now = int(time.time())
 
         if self.store is not None:
             cached = self.store.get_cached_feed(FEED_NAME, now)
             if cached is not None:
                 clean_cache = self._validate_cached_catalog(cached)
-                if clean_cache is not None:
+                if clean_cache:
                     return clean_cache
 
         raw = self.get(self.FEED_URL)
@@ -113,11 +123,16 @@ class CISAKEVEnricher(BaseEnricher):
                 "product": api_text(item.get("product"), max_length=256),
                 "vulnerability_name": api_text(item.get("vulnerabilityName"), max_length=256),
                 "date_added": item["dateAdded"],
-                "short_description": api_text(item.get("shortDescription"), max_length=2048),
-                "required_action": api_text(item.get("requiredAction"), max_length=2048),
+                "short_description": api_paragraph(item.get("shortDescription"), max_length=2048),
+                "required_action": api_paragraph(item.get("requiredAction"), max_length=2048),
                 "due_date": due_date,
                 "ransomware_use": ransomware_use,
             }
+
+        # An empty catalog would mark every CVE as "not listed".
+        if not catalog:
+            self.logger.warning("[%s] the catalog has no readable entry", self.name)
+            return None
 
         if self.store is not None:
             ttl = getattr(self, "cache_ttl_seconds", self.default_ttl_seconds)
@@ -162,8 +177,8 @@ class CISAKEVEnricher(BaseEnricher):
                 "product": api_text(entry.get("product"), max_length=256),
                 "vulnerability_name": api_text(entry.get("vulnerability_name"), max_length=256),
                 "date_added": entry["date_added"],
-                "short_description": api_text(entry.get("short_description"), max_length=2048),
-                "required_action": api_text(entry.get("required_action"), max_length=2048),
+                "short_description": api_paragraph(entry.get("short_description"), max_length=2048),
+                "required_action": api_paragraph(entry.get("required_action"), max_length=2048),
                 "due_date": due_date,
                 "ransomware_use": ransomware_use,
             }

@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from src import __version__
 from src.models import EnrichmentResult
 from src.utils.security import sanitize_sensitive_data
 
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = __version__
 _INVESTIGATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 

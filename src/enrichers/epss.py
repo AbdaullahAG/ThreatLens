@@ -33,6 +33,7 @@ class EPSSEnricher(BaseEnricher):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._cache: dict[str, dict] = {}
+        self._asked: set[str] = set()  # answered by a batch, with or without a score
 
     def is_available(self) -> bool:
         return True  # Free, no key required
@@ -56,6 +57,7 @@ class EPSSEnricher(BaseEnricher):
             if not isinstance(rows, list):
                 continue
             requested = set(batch)
+            self._asked.update(requested)
             for raw_row in rows[:_BATCH_SIZE]:
                 row = allowlisted_object(raw_row, {"cve", "epss", "percentile"})
                 cve_id = api_cve(row.get("cve"))
@@ -68,6 +70,8 @@ class EPSSEnricher(BaseEnricher):
 
         cve_id = ioc.value.upper()
         row = self._cache.get(cve_id)
+        if row is None and cve_id in self._asked:
+            return self.fail(result, "No EPSS score for this CVE", answered=True)
         if row is None:
             data = self.get(self.BASE_URL, params={"cve": cve_id})
             rows = data.get("data") if data else None
@@ -80,8 +84,7 @@ class EPSSEnricher(BaseEnricher):
                 self._cache[cve_id] = row
 
         if not row:
-            result.errors[self.name] = "No EPSS data"
-            return result
+            return self.fail(result, "No EPSS score for this CVE", answered=isinstance(rows, list))
 
         result.epss_score = api_probability(row.get("epss"))
         result.epss_percentile = api_probability(row.get("percentile"))

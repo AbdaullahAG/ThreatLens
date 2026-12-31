@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from src.assets.importer import AssetImportError, AssetImporter
+from src.storage import InvestigationStore
 
 
 def _write(tmp_path, name: str, content: str) -> str:
@@ -57,10 +60,11 @@ class TestColumnValidation:
         with pytest.raises(AssetImportError, match="Duplicate"):
             AssetImporter().import_file(path)
 
-    def test_unknown_column_rejected_by_header_allow_list(self, tmp_path):
+    def test_unknown_column_is_not_read_and_named(self, tmp_path):
         path = _write(tmp_path, "assets.csv", "hostname,criticality,unexpected\nweb01,high,x\n")
-        with pytest.raises(AssetImportError, match="allow-list"):
-            AssetImporter().import_file(path)
+        result = AssetImporter().import_file(path)
+        assert [asset.hostname for asset in result.assets] == ["web01"]
+        assert result.notes == ["Columns not used: unexpected."]
 
     def test_empty_file_no_header_rejected(self, tmp_path):
         path = _write(tmp_path, "assets.csv", "")
@@ -69,13 +73,13 @@ class TestColumnValidation:
 
 
 class TestRowValidation:
-    def test_invalid_criticality_skipped_not_fatal(self, tmp_path):
+    def test_invalid_criticality_is_kept_as_unknown(self, tmp_path):
         csv_text = "hostname,criticality\nweb01,supercritical\nweb02,high\n"
         path = _write(tmp_path, "assets.csv", csv_text)
         result = AssetImporter().import_file(path)
-        assert len(result.assets) == 1
-        assert result.assets[0].hostname == "web02"
-        assert len(result.skipped_rows) == 1
+        assert [(a.hostname, a.criticality) for a in result.assets] == [("web01", "unknown"), ("web02", "high")]
+        assert not result.skipped_rows
+        assert "web01" in result.notes[0]
 
     def test_invalid_ip_skipped(self, tmp_path):
         csv_text = "ip,criticality\nnot-an-ip,high\n203.0.113.5,high\n"
@@ -89,12 +93,11 @@ class TestRowValidation:
         result = AssetImporter().import_file(path)
         assert len(result.assets) == 1
 
-    def test_unrecognised_internet_facing_value_skipped(self, tmp_path):
+    def test_unrecognised_internet_facing_value_is_unknown(self, tmp_path):
         csv_text = "hostname,criticality,internet_facing\nweb01,high,maybe\nweb02,high,yes\n"
         path = _write(tmp_path, "assets.csv", csv_text)
         result = AssetImporter().import_file(path)
-        assert len(result.assets) == 1
-        assert result.assets[0].hostname == "web02"
+        assert [asset.internet_facing for asset in result.assets] == [None, True]
 
 
 class TestSecurityHardening:
@@ -169,3 +172,21 @@ class TestStoragePersistence:
         rows = store.list_assets()
         assert len(rows) == 1
         assert rows[0]["hostname"] == "web02"
+
+
+def test_components_column_is_imported_and_added_to_older_databases(tmp_path):
+    database = tmp_path / "old.db"
+    with sqlite3.connect(database) as conn:  # the table as created by v2.3
+        conn.execute(
+            "CREATE TABLE assets (id INTEGER PRIMARY KEY AUTOINCREMENT, hostname TEXT, ip_address TEXT, "
+            "criticality TEXT NOT NULL, internet_facing INTEGER NOT NULL DEFAULT 0, owner TEXT, product TEXT, "
+            "imported_at TEXT NOT NULL, source_file TEXT)"
+        )
+        conn.execute("INSERT INTO assets (hostname, criticality, imported_at) VALUES ('old1', 'low', 'x')")
+    store = InvestigationStore(str(database))
+    assert [(a["hostname"], a["components"]) for a in store.list_assets()] == [("old1", None)]
+
+    inventory = tmp_path / "assets.csv"
+    inventory.write_text("hostname,criticality,product,components\napp1,high,Spring Boot,log4j-core; jackson\n", encoding="utf-8")
+    store.replace_assets(AssetImporter().import_file(str(inventory)).assets, source_file="assets.csv")
+    assert store.list_assets()[0]["components"] == "log4j-core; jackson"

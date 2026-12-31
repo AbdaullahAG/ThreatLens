@@ -5,10 +5,13 @@ Free tier: 4 lookups/min, 500/day
 https://developers.virustotal.com/reference
 """
 
+from __future__ import annotations
+
 import base64
 from src.models import IOC, IOCType, EnrichmentResult
 from src.enrichers.base import BaseEnricher
-from src.utils.security import allowlisted_object, api_country, api_integer, api_mapping_values, api_string_list, api_text
+from src.utils.dates import api_timestamp
+from src.utils.security import allowlisted_object, api_asn, api_country, api_integer, api_mapping_values, api_string_list, api_text
 
 
 class VirusTotalEnricher(BaseEnricher):
@@ -17,6 +20,7 @@ class VirusTotalEnricher(BaseEnricher):
 
     BASE_URL = "https://www.virustotal.com/api/v3"
     allowed_hosts = {"www.virustotal.com"}
+    rate_limit_waits = (20, 45)  # the free limit is counted per minute
 
     def is_available(self) -> bool:
         return bool(self.api_key)
@@ -35,8 +39,13 @@ class VirusTotalEnricher(BaseEnricher):
             return self._enrich_hash(ioc, result)
         return result
 
-    def _parse_stats(self, attributes: dict, result: EnrichmentResult) -> bool:
-        """Parse last_analysis_stats into result fields."""
+    def _parse_stats(self, attributes: dict, result: EnrichmentResult) -> dict[str, int] | None:
+        """
+        Merge last_analysis_stats into the result and return VirusTotal's own counts.
+
+        Votes are merged with ``max`` because other providers may already have
+        recorded a signal that a zero from VirusTotal must not erase.
+        """
         stats = allowlisted_object(
             attributes.get("last_analysis_stats"),
             {"malicious", "suspicious", "harmless", "undetected", "timeout", "failure", "confirmed-timeout"},
@@ -46,13 +55,36 @@ class VirusTotalEnricher(BaseEnricher):
             for key, value in stats.items()
             if (parsed := api_integer(value, maximum=100_000)) is not None
         }
-        if not counts:
-            return False
-        result.malicious_votes = counts.get("malicious", 0)
-        result.suspicious_votes = counts.get("suspicious", 0)
+        # Engines that timed out or failed say nothing about the indicator.
+        analysed = sum(counts.get(kind, 0) for kind in ("malicious", "suspicious", "harmless", "undetected"))
+        if not analysed:
+            return None
+        result.malicious_votes = max(result.malicious_votes, counts.get("malicious", 0))
+        result.suspicious_votes = max(result.suspicious_votes, counts.get("suspicious", 0))
         result.harmless_votes = counts.get("harmless", 0)
-        result.total_scanners = sum(counts.values())
-        return True
+        result.positives = counts.get("malicious", 0)
+        result.total_scanners = analysed
+        scanned_at = api_timestamp(attributes.get("last_analysis_date"))
+        if scanned_at:
+            result.evidence_dates[self.name] = scanned_at
+        return counts
+
+    @staticmethod
+    def _flagged_by(attributes: dict) -> list[dict[str, str | None]]:
+        """Engines that flagged the IOC, malicious before suspicious, then by name."""
+        verdicts = attributes.get("last_analysis_results")
+        flagged = []
+        for name, verdict in list(verdicts.items())[:500] if isinstance(verdicts, dict) else []:
+            engine = api_text(name, max_length=64)
+            details = allowlisted_object(verdict, {"category", "result"})
+            category = details.get("category")
+            if engine and category in ("malicious", "suspicious"):
+                flagged.append({
+                    "engine": engine,
+                    "category": category,
+                    "result": api_text(details.get("result"), max_length=128),
+                })
+        return sorted(flagged, key=lambda item: (item["category"], item["engine"].lower()))
 
     @staticmethod
     def _attributes(data: dict) -> dict:
@@ -63,6 +95,7 @@ class VirusTotalEnricher(BaseEnricher):
             {
                 "last_analysis_stats", "country", "asn", "as_owner", "categories", "tags",
                 "last_final_url", "meaningful_name", "names", "type_description", "size",
+                "last_analysis_date", "last_analysis_results",
             },
         )
 
@@ -72,13 +105,12 @@ class VirusTotalEnricher(BaseEnricher):
             headers=self._headers(),
         )
         if not data:
-            result.errors[self.name] = "No data"
-            return result
+            return self.fail(result, "No data")
 
         attrs = self._attributes(data)
-        if not self._parse_stats(attrs, result):
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+        counts = self._parse_stats(attrs, result)
+        if counts is None:
+            return self.fail(result, "Known to VirusTotal, but no engine has given a result yet", answered=True)
 
         # Fill in missing fields from VT
         if not result.country:
@@ -86,14 +118,15 @@ class VirusTotalEnricher(BaseEnricher):
         if not result.asn:
             asn = attrs.get("asn")
             safe_asn = api_integer(asn, maximum=4_294_967_295)
-            result.asn = str(safe_asn) if safe_asn is not None else None
+            result.asn = api_asn(safe_asn)
         if not result.organization:
             result.organization = api_text(attrs.get("as_owner"), max_length=512)
 
         result.sources[self.name] = {
-            "malicious": result.malicious_votes,
-            "suspicious": result.suspicious_votes,
-            "harmless": result.harmless_votes,
+            "malicious": counts.get("malicious", 0),
+            "flagged_by": self._flagged_by(attrs),
+            "suspicious": counts.get("suspicious", 0),
+            "harmless": counts.get("harmless", 0),
             "country": api_country(attrs.get("country")),
         }
         return result
@@ -104,20 +137,20 @@ class VirusTotalEnricher(BaseEnricher):
             headers=self._headers(),
         )
         if not data:
-            result.errors[self.name] = "No data"
-            return result
+            return self.fail(result, "No data")
 
         attrs = self._attributes(data)
-        if not self._parse_stats(attrs, result):
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+        counts = self._parse_stats(attrs, result)
+        if counts is None:
+            return self.fail(result, "Known to VirusTotal, but no engine has given a result yet", answered=True)
 
         result.categories = sorted(set(api_mapping_values(attrs.get("categories"), max_items=100, max_length=256)))
         result.tags = api_string_list(attrs.get("tags"), max_items=100, max_length=128)
 
         result.sources[self.name] = {
-            "malicious": result.malicious_votes,
-            "suspicious": result.suspicious_votes,
+            "malicious": counts.get("malicious", 0),
+            "flagged_by": self._flagged_by(attrs),
+            "suspicious": counts.get("suspicious", 0),
             "categories": result.categories,
         }
         return result
@@ -130,17 +163,19 @@ class VirusTotalEnricher(BaseEnricher):
             headers=self._headers(),
         )
         if not data:
-            result.errors[self.name] = "No data"
-            return result
+            return self.fail(result, "No data")
 
         attrs = self._attributes(data)
-        if not self._parse_stats(attrs, result):
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+        counts = self._parse_stats(attrs, result)
+        if counts is None:
+            return self.fail(result, "Known to VirusTotal, but no engine has given a result yet", answered=True)
 
+        result.categories = sorted(set(api_mapping_values(attrs.get("categories"), max_items=100, max_length=256)))
         result.sources[self.name] = {
-            "malicious": result.malicious_votes,
-            "suspicious": result.suspicious_votes,
+            "malicious": counts.get("malicious", 0),
+            "flagged_by": self._flagged_by(attrs),
+            "suspicious": counts.get("suspicious", 0),
+            "categories": result.categories,
             "final_url": api_text(attrs.get("last_final_url"), max_length=2048),
         }
         return result
@@ -151,15 +186,13 @@ class VirusTotalEnricher(BaseEnricher):
             headers=self._headers(),
         )
         if not data:
-            result.errors[self.name] = "No data"
-            return result
+            return self.fail(result, "No data")
 
         attrs = self._attributes(data)
-        if not self._parse_stats(attrs, result):
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+        counts = self._parse_stats(attrs, result)
+        if counts is None:
+            return self.fail(result, "Known to VirusTotal, but no engine has given a result yet", answered=True)
 
-        result.positives = result.malicious_votes
         result.file_name = api_text(attrs.get("meaningful_name"), max_length=512)
         if result.file_name is None:
             names = api_string_list(attrs.get("names"), max_items=100, max_length=512)
@@ -169,7 +202,9 @@ class VirusTotalEnricher(BaseEnricher):
         result.tags = api_string_list(attrs.get("tags"), max_items=100, max_length=128)
 
         result.sources[self.name] = {
-            "malicious": result.malicious_votes,
+            "malicious": counts.get("malicious", 0),
+            "flagged_by": self._flagged_by(attrs),
+            "suspicious": counts.get("suspicious", 0),
             "total": result.total_scanners,
             "file_type": result.file_type,
             "file_name": result.file_name,

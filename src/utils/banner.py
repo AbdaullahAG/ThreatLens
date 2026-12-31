@@ -5,6 +5,8 @@ Banner — printed at startup.
 from rich.console import Console
 from rich.text import Text
 
+from src import __version__
+
 console = Console()
 
 BANNER = r"""
@@ -19,7 +21,7 @@ BANNER = r"""
 def print_banner():
     text = Text(BANNER, style="bold cyan")
     subtitle = Text(
-        "  Professional Multi-Source Threat Intelligence Enricher  v2.2.0\n"
+        f"  Professional Multi-Source Threat Intelligence Enricher  v{__version__}\n"
         "  APIs: AbuseIPDB • VirusTotal • AlienVault OTX • Shodan • URLScan • NVD • CISA KEV • EPSS",
         style="dim white",
     )

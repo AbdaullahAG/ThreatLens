@@ -22,10 +22,31 @@ jobs:
       - name: Verify lockfile integrity
         run: python -m pip install --require-hashes --dry-run -r requirements.lock
       - name: Unit and integration tests
-        run: python -m pytest tests/ -q --ignore=tests/test_cli_e2e.py
+        run: python -m pytest tests/ -q
       - name: Lint (ruff)
         run: ruff check .
       - name: SAST (bandit)
         run: bandit -q -r src main.py
       - name: Dependency audit (pip-audit)
-        run: pip-audit -r requirements.txt
+        run: |
+          pip-audit -r requirements.txt
+          pip-audit -r requirements.lock --require-hashes --disable-pip
+
+  compatibility:
+    # The oldest supported and a recent Python, installed from the lockfile.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install "pytest>=8.0.0"
+      - name: Unit and integration tests
+        run: python -m pytest tests/ -q

@@ -9,7 +9,7 @@ from src.models import IOC, IOCType, EnrichmentResult
 
 
 def _cve_result(cve="CVE-2021-44228", **overrides) -> EnrichmentResult:
-    result = EnrichmentResult(ioc=IOC(cve, IOCType.CVE))
+    result = EnrichmentResult(ioc=IOC(cve, IOCType.CVE), sources={"nvd": {}, "epss": {}, "cisa_kev": {"listed": False}})
     for key, value in overrides.items():
         setattr(result, key, value)
     return result
@@ -91,7 +91,7 @@ class TestSeverityDriven:
         assert card.decision == Decision.MONITOR
 
     def test_no_cvss_data_defaults_to_monitor(self):
-        result = _cve_result()
+        result = _cve_result(epss_score=0.01)
         card = decide(result, AssetContext())
         assert card.decision == Decision.MONITOR
         assert any("no cvss" in r.lower() for r in card.reasons)

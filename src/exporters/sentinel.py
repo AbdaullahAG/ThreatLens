@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import time
 import json
+import logging
 import re
 import uuid
 from urllib.parse import quote, urlencode, urlsplit
@@ -26,7 +27,10 @@ from src.utils.security import allowlisted_object, api_text, validate_https_endp
 
 _LOGIN_HOST = "login.microsoftonline.com"
 _SCOPE = "https://monitor.azure.com/.default"
+MAX_SENTINEL_BATCH_BYTES = 900_000  # Azure refuses calls over 1 MB
 _API_VERSION = "2023-01-01"
+# Azure issues immutable IDs as "dcr-" followed by 32 hexadecimal digits.
+_DCR_ID_RE = re.compile(r"^dcr-[0-9a-f]{32}$", re.IGNORECASE)
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
@@ -55,17 +59,21 @@ class SentinelExporter(BaseExporter):
             )
             or parsed_dce.path not in ("", "/")
             or not self._valid_tenant(tenant_id)
-            or not self._valid_guid(dcr_immutable_id)
+            or not self._valid_dcr_id(dcr_immutable_id)
             or not _IDENTIFIER_RE.fullmatch(stream_name)
         ):
             raise ValueError("Sentinel destination or identifiers are invalid")
         allowed = {_LOGIN_HOST}
         if dce_host:
             allowed.add(dce_host)
+        if not verify_tls:
+            logging.getLogger("threatlens.export.sentinel").warning(
+                "[sentinel] --export-insecure-tls is ignored: Microsoft's certificates are always verified"
+            )
         super().__init__(
             allowed_hosts=allowed,
             allowed_authorities={(_LOGIN_HOST, None), (dce_host, parsed_dce.port)},
-            verify_tls=verify_tls,
+            verify_tls=True,
             **kwargs,
         )
 
@@ -99,8 +107,10 @@ class SentinelExporter(BaseExporter):
                 return False
 
     @staticmethod
-    def _valid_guid(value: str) -> bool:
-        """Accept only canonical UUID identifiers in the Sentinel URL path."""
+    def _valid_dcr_id(value: str) -> bool:
+        """Accept only an Azure DCR immutable ID or a canonical UUID in the URL path."""
+        if isinstance(value, str) and _DCR_ID_RE.fullmatch(value):
+            return True
         try:
             return str(uuid.UUID(value)) == value.lower()
         except (ValueError, TypeError, AttributeError):
@@ -171,8 +181,10 @@ class SentinelExporter(BaseExporter):
 
         sent = 0
         failed = 0
-        for batch in self.chunk(events, self.batch_size):
-            response = self._post(endpoint, json_body=batch, headers=headers)
+        for batch in self.chunk(events, self.batch_size, MAX_SENTINEL_BATCH_BYTES):
+            # Sentinel requires the event time under this name.
+            rows = [{"TimeGenerated": event.get("@timestamp"), **event} for event in batch]
+            response = self._post(endpoint, json_body=rows, headers=headers)
             if response is not None:
                 sent += len(batch)
             else:

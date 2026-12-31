@@ -2,20 +2,23 @@
 """
 ThreatLens - Professional Threat Intelligence CLI Tool
 Author: Threat Intel Project
-Version: 2.2.0
 """
 
-import sys
 import argparse
+import sqlite3
+import sys
 from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent))
 
+from src import __version__
 from src.engine import ThreatLensEngine
-from src.utils.logger import setup_logger
+from src.models import DEFAULT_STALE_AFTER_DAYS
+from src.utils.logger import protect_secrets, setup_logger
 from src.utils.config import Config
 from src.utils.banner import print_banner
 
@@ -33,7 +36,7 @@ Examples:
   python main.py -i 8.8.8.8
 
   # Scan multiple IOCs (IP, domain, hash, CVE)
-  python main.py -i 8.8.8.8 -d example.com -s abc123def456 -c CVE-2021-44228
+  python main.py -i 8.8.8.8 -d example.com -s 44d88612fea8a8f36de82e1278abb02f -c CVE-2021-44228
 
   # Scan from a log file
   python main.py --file /var/log/access.log
@@ -232,7 +235,7 @@ Examples:
     vuln_group.add_argument(
         "--import-assets",
         metavar="CSV_PATH",
-        help="Import an asset inventory CSV (hostname/ip, criticality, internet_facing, owner, product) "
+        help="Import an asset inventory CSV (hostname/ip, criticality, internet_facing, owner, product, components) "
              "before scanning; replaces any previously imported inventory",
     )
     vuln_group.add_argument(
@@ -302,6 +305,14 @@ Examples:
         help="Cache lifetime in seconds (default: 3600)",
     )
     misc_group.add_argument(
+        "--stale-after",
+        type=int,
+        metavar="DAYS",
+        default=DEFAULT_STALE_AFTER_DAYS,
+        help="Report provider evidence older than this many days as outdated "
+             f"(1-3650; default: {DEFAULT_STALE_AFTER_DAYS})",
+    )
+    misc_group.add_argument(
         "--no-cache",
         action="store_true",
         help="Bypass IOC and provider-feed caches; does not disable investigation history",
@@ -331,7 +342,7 @@ Examples:
     misc_group.add_argument(
         "--version",
         action="version",
-        version="ThreatLens v2.2.0",
+        version=f"ThreatLens v{__version__}",
     )
 
     return parser 
@@ -340,6 +351,26 @@ Examples:
 def validate_args(args: argparse.Namespace) -> bool:
     """Ensure at least one IOC source is provided."""
     has_input = any([args.ip, args.domain, args.hash, args.cve, args.file])
+    scans = has_input or args.watchlist_scan
+    # Refuse options that would otherwise be ignored without a word.
+    needs_scan = [
+        option for option, used in (
+            ("--decision-cards", args.decision_cards), ("--evidence-pack", args.evidence_pack),
+            ("--export", args.export), ("--privacy-preview", args.privacy_preview),
+        ) if used
+    ]
+    if needs_scan and not scans:
+        console.print(f"[red]{', '.join(needs_scan)} need(s) IOCs to investigate, for example with -c or --file.[/]")
+        return False
+    if args.watchlist_add and not has_input:
+        console.print("[red]--watchlist-add needs the IOCs to add, for example with -i or -d.[/]")
+        return False
+    if args.export_insecure_tls and not args.export:
+        console.print("[red]--export-insecure-tls can only be used with --export.[/]")
+        return False
+    if not 1 <= args.stale_after <= 3650:
+        console.print("[red]--stale-after must be between 1 and 3650 days.[/]")
+        return False
     history_actions = [
         bool(getattr(args, "history_list", False)),
         bool(getattr(args, "history_search", None)),
@@ -357,8 +388,9 @@ def validate_args(args: argparse.Namespace) -> bool:
         console.print("[red]Choose only one history action: list, search, IOC timeline, delete, or prune.[/]")
         return False
     if history_requested and (has_input or getattr(args, "watchlist_add", False) or getattr(args, "watchlist_list", False)
-                              or getattr(args, "watchlist_remove", None) or getattr(args, "watchlist_scan", False)):
-        console.print("[red]History operations must be run separately from IOC scans and watchlist actions.[/]")
+                              or getattr(args, "watchlist_remove", None) or getattr(args, "watchlist_scan", False)
+                              or args.import_assets):
+        console.print("[red]History operations must be run separately from IOC scans, imports and watchlist actions.[/]")
         return False
     if history_requested and not any(history_actions) and not getattr(args, "history_export", None):
         console.print("[red]Use --history-list or --history-search with history filters.[/]")
@@ -383,7 +415,10 @@ def validate_args(args: argparse.Namespace) -> bool:
         or getattr(args, "watchlist_remove", None)
         or getattr(args, "watchlist_scan", False)
     )
-    if not has_input and not standalone_watchlist_action:
+    if args.import_assets and (args.watchlist_list or args.watchlist_remove):
+        console.print("[red]--import-assets cannot be combined with --watchlist-list or --watchlist-remove.[/]")
+        return False
+    if not has_input and not standalone_watchlist_action and not args.import_assets:
         if history_requested:
             return True
         console.print(
@@ -415,6 +450,12 @@ def validate_args(args: argparse.Namespace) -> bool:
 
 
 def main():
+    # A terminal or pipe that cannot show a character gets a "?" instead of
+    # ending the run.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = build_parser()
     args = parser.parse_args()
 
@@ -433,6 +474,8 @@ def main():
         parser.error("--export requires --privacy-mode standard; exporters are separate external destinations")
     if not 1 <= args.watchlist_ttl_days <= 3650:
         parser.error("--watchlist-ttl-days must be between 1 and 3650")
+    if args.config != parser.get_default("config") and not Path(args.config).is_file():
+        parser.error(f"--config file not found: {args.config}")
 
     # Setup logger
     logger = setup_logger(verbose=args.verbose)
@@ -449,11 +492,16 @@ def main():
         )
         if args.cache_ttl < 0:
             raise ValueError("cache_ttl must be zero or greater")
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
+    protect_secrets(config.secret_values())
 
     # Run engine
-    engine = ThreatLensEngine(config=config, logger=logger, args=args)
+    try:
+        engine = ThreatLensEngine(config=config, logger=logger, args=args)
+    except (OSError, sqlite3.Error) as exc:
+        console.print(Text(f"✗ The local database {args.cache_path} cannot be used: {exc}", style="red"))
+        sys.exit(1)
     success = engine.run()
 
     sys.exit(0 if success else 1)

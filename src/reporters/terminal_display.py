@@ -13,7 +13,8 @@ from rich.text import Text
 from rich.columns import Columns
 from rich import box
 
-from src.models import EnrichmentResult, IOCType
+from src.models import EVIDENCE_DATE_LABELS, EnrichmentResult, IOCType
+from src.utils.dates import age_in_days, age_text
 
 console = Console()
 
@@ -42,13 +43,18 @@ def display_results(results: List[EnrichmentResult]):
     cves     = [r for r in results if r.ioc.ioc_type == IOCType.CVE]
 
     if ips:
-        console.print(_build_ip_table(ips))
+        console.print(_build_table("🌐  IP Address Results", ips, "cyan"))
     if domains:
-        console.print(_build_domain_table(domains))
+        console.print(_build_table("🔗  Domain & URL Results", domains, "magenta"))
     if hashes:
-        console.print(_build_hash_table(hashes))
+        console.print(_build_table("🔑  File Hash Results", hashes, "yellow"))
     if cves:
-        console.print(_build_cve_table(cves))
+        console.print(_build_table("⚠️   CVE Results", cves, "red"))
+    if any(r.evidence_dates for r in results):
+        console.print(_build_evidence_table(results))
+    if any(r.flagging_engines() for r in results):
+        console.print(_build_engines_table(results))
+    _print_evidence_notes(results)
 
     _print_summary(results)
 
@@ -58,137 +64,198 @@ def _verdict_text(verdict: str) -> Text:
     return Text(verdict, style=style)
 
 
-def _build_ip_table(results: List[EnrichmentResult]) -> Table:
-    t = Table(
-        title="🌐  IP Address Results",
-        box=box.ROUNDED,
-        show_lines=True,
-        border_style="cyan",
-        header_style="bold white on blue",
-    )
-    t.add_column("IP Address",      style="cyan",    min_width=16)
-    t.add_column("Verdict",         min_width=12,    justify="center")
-    t.add_column("Abuse %",         justify="right",  min_width=8)
-    t.add_column("Country",         min_width=8)
-    t.add_column("ISP / Org",       min_width=20)
-    t.add_column("Reports",         justify="right",  min_width=8)
-    t.add_column("Open Ports",      min_width=18)
-    t.add_column("Shodan Vulns",    min_width=16)
+def _count_text(count: int | None) -> str:
+    return "—" if count is None else str(count)
 
+
+def _some(items: list, limit: int) -> str:
+    """The first items, and how many are not shown."""
+    listed = ", ".join(str(item) for item in items[:limit])
+    return listed + (f", +{len(items) - limit} more" if len(items) > limit else "")
+
+
+def _virustotal_text(r: EnrichmentResult) -> str | None:
+    malicious = r.virustotal_votes("malicious")
+    if malicious is None:
+        return None
+    suspicious = r.virustotal_votes("suspicious") or 0
+    text = f"{malicious} malicious" + (f", {suspicious} suspicious" if suspicious else "")
+    return f"{text} of {r.total_scanners} engines" if r.total_scanners else "not scanned yet"
+
+
+def _otx_text(r: EnrichmentResult) -> str | None:
+    otx = r.sources.get("otx")
+    count = otx.get("pulse_count") if isinstance(otx, dict) else None
+    if count is None:
+        return None
+    known_good = count and otx.get("allow_listed")
+    return f"{count} pulse(s)" + (", but OTX lists it as known good" if known_good else "")
+
+
+def _findings(r: EnrichmentResult) -> list[tuple[str, str | None]]:
+    """What each source said, as (label, text). None means it gave no value."""
+    score = r.abuseipdb_value("abuse_score")
+    if r.ioc.ioc_type == IOCType.IP:
+        network = " · ".join(value for value in (r.country, r.organization or r.isp, r.asn) if value)
+        return [
+            ("AbuseIPDB", None if score is None else f"{score}%, {_count_text(r.total_reports)} report(s)"),
+            ("VirusTotal", _virustotal_text(r)),
+            ("OTX", _otx_text(r)),
+            ("Network", network),
+            ("Ports", _some(r.open_ports, 10)),
+            ("Vulns", _some(r.shodan_vulns, 3)),
+        ]
+    if r.ioc.ioc_type == IOCType.HASH:
+        size = f"{r.file_size:,} bytes" if r.file_size else None
+        return [
+            ("VirusTotal", _virustotal_text(r)),
+            ("OTX", _otx_text(r)),
+            ("File", " · ".join(value for value in (r.file_name, r.file_type, size) if value)),
+            ("Tags", _some(r.tags, 5)),
+        ]
+    if r.ioc.ioc_type == IOCType.CVE:
+        kev = r.sources.get("cisa_kev")
+        exploited = None
+        if r.cisa_kev:
+            exploited = "yes" + (f", fix due {r.cisa_kev_due_date}" if r.cisa_kev_due_date else "") + (
+                ", used by ransomware" if r.cisa_kev_ransomware_use else ""
+            )
+        elif isinstance(kev, dict):
+            exploited = "not in the CISA KEV catalog"
+        cvss = None if r.cvss_score is None else f"{r.cvss_score} ({r.cvss_version or 'CVSS'})"
+        epss = None if r.epss_score is None else f"{r.epss_score:.1%} chance in 30 days"
+        description = r.cve_description or ""
+        return [
+            ("Exploited", exploited),
+            ("CVSS", cvss),
+            ("EPSS", epss),
+            ("Published", r.published_date or ""),
+            ("Affects", _some(r.affected_products, 3)),
+            ("About", description[:160] + ("…" if len(description) > 160 else "")),
+        ]
+    return [
+        ("VirusTotal", _virustotal_text(r)),
+        ("OTX", _otx_text(r)),
+        ("URLScan", r.urlscan_verdict),
+        ("Categories", _some(r.categories, 4)),
+        ("Country", r.country or ""),
+    ]
+
+
+_LABEL_SOURCES = {
+    "AbuseIPDB": "abuseipdb", "VirusTotal": "virustotal", "OTX": "otx",
+    "URLScan": "urlscan", "CVSS": "nvd", "EPSS": "epss",
+}
+
+
+def _no_value_text(r: EnrichmentResult, label: str) -> str:
+    """Tell a source that has no record apart from one that did not answer."""
+    source = _LABEL_SOURCES.get(label)
+    return "no record" if source in r.errors and source not in r.failed_sources else "—"
+
+
+def _build_table(title: str, results: List[EnrichmentResult], color: str) -> Table:
+    """Three columns whose text wraps, so a narrow terminal or a pipe loses nothing."""
+    t = Table(title=title, box=box.ROUNDED, show_lines=True, border_style=color,
+              header_style="bold white on blue")
+    t.add_column("IOC", style=color, overflow="fold", ratio=3)
+    t.add_column("Verdict", justify="center", no_wrap=True, min_width=11)
+    t.add_column("Findings", overflow="fold", ratio=5)
     for r in results:
-        t.add_row(
-            r.ioc.value,
-            _verdict_text(r.verdict),
-            str(r.abuse_score),
-            r.country or "—",
-            r.organization or r.isp or "—",
-            str(r.total_reports),
-            ", ".join(str(p) for p in r.open_ports[:6]) or "—",
-            ", ".join(r.shodan_vulns[:3]) or "—",
-        )
+        verdict = _verdict_text(r.verdict)
+        if r.confidence_score:
+            verdict.append(f"\n{r.confidence_score}/100", style="not bold dim")
+        if r.cached:
+            verdict.append("\n(cached)", style="not bold dim")
+        findings = Text()
+        for label, text in _findings(r):
+            if text != "":  # nothing worth a line; None is shown as unanswered
+                findings.append(f"{label}: ", style="bold")
+                findings.append(f"{_no_value_text(r, label) if text is None else text}\n")
+        for reason in r.explanation[:1]:
+            findings.append(reason, style="italic")
+        unanswered = r.unanswered_text()
+        if unanswered:
+            findings.append(f"\n{unanswered}", style="yellow")
+        t.add_row(Text(r.ioc.value), verdict, findings)
     return t
 
 
-def _build_domain_table(results: List[EnrichmentResult]) -> Table:
+def _build_evidence_table(results: List[EnrichmentResult]) -> Table:
+    """When each source last looked at, or received a report about, an IOC."""
+    dated = [r for r in results if r.evidence_dates]
+    sources = [name for name in EVIDENCE_DATE_LABELS if any(name in r.evidence_dates for r in dated)]
     t = Table(
-        title="🔗  Domain & URL Results",
+        title="🕒  Evidence Dates (UTC)",
         box=box.ROUNDED,
         show_lines=True,
-        border_style="magenta",
+        border_style="blue",
         header_style="bold white on blue",
     )
-    t.add_column("IOC",             style="magenta", min_width=32, no_wrap=False)
-    t.add_column("Type",            min_width=8)
-    t.add_column("Verdict",         min_width=12,    justify="center")
-    t.add_column("VT Malicious",    justify="right",  min_width=12)
-    t.add_column("VT Suspicious",   justify="right",  min_width=13)
-    t.add_column("URLScan",         min_width=12,    justify="center")
-    t.add_column("Categories",      min_width=20)
+    t.add_column("IOC", style="cyan", overflow="fold", max_width=44)
+    for name in sources:
+        t.add_column(EVIDENCE_DATE_LABELS[name].replace(" last", "\nlast"), justify="center")
 
-    for r in results:
-        t.add_row(
-            r.ioc.value[:60] + ("…" if len(r.ioc.value) > 60 else ""),
-            r.ioc.ioc_type.value,
-            _verdict_text(r.verdict),
-            str(r.malicious_votes),
-            str(r.suspicious_votes),
-            r.urlscan_verdict or "—",
-            ", ".join(r.categories[:3]) or "—",
-        )
+    for r in dated:
+        outdated = r.outdated_sources()
+        cells = []
+        for name in sources:
+            days = age_in_days(r.evidence_dates.get(name))
+            if days is None:
+                cells.append(Text("—", style="dim"))
+                continue
+            text = f"{r.evidence_dates[name][:10]}\n{age_text(days)}"
+            cells.append(Text(f"{text} ⚠", style="bold yellow") if name in outdated else Text(text))
+        t.add_row(Text(r.ioc.value[:60] + ("…" if len(r.ioc.value) > 60 else "")), *cells)
     return t
 
 
-def _build_hash_table(results: List[EnrichmentResult]) -> Table:
+def _build_engines_table(results: List[EnrichmentResult], limit: int = 10) -> Table:
+    """Which VirusTotal engines flagged each IOC, so they can be checked."""
     t = Table(
-        title="🔑  File Hash Results",
+        title="🛡  Flagged on VirusTotal by",
         box=box.ROUNDED,
         show_lines=True,
-        border_style="yellow",
+        border_style="blue",
         header_style="bold white on blue",
     )
-    t.add_column("Hash",            style="yellow",  min_width=20, no_wrap=False)
-    t.add_column("Verdict",         min_width=12,    justify="center")
-    t.add_column("File Name",       min_width=20)
-    t.add_column("File Type",       min_width=14)
-    t.add_column("Size (bytes)",    justify="right",  min_width=12)
-    t.add_column("Detections",      justify="center", min_width=14)
-    t.add_column("Tags",            min_width=20)
-
+    t.add_column("IOC", style="cyan", overflow="fold", max_width=44)
+    t.add_column("Flagged", justify="right", no_wrap=True)
+    t.add_column("Engines", overflow="fold")
     for r in results:
-        det = f"{r.positives}/{r.total_scanners}" if r.total_scanners else "—"
-        t.add_row(
-            r.ioc.value[:20] + "…" if len(r.ioc.value) > 20 else r.ioc.value,
-            _verdict_text(r.verdict),
-            r.file_name or "—",
-            r.file_type or "—",
-            str(r.file_size) if r.file_size else "—",
-            det,
-            ", ".join(r.tags[:3]) or "—",
-        )
+        engines = r.flagging_engines()
+        if engines:
+            more = f", +{len(engines) - limit} more (see the reports)" if len(engines) > limit else ""
+            if r.unnamed_engines():
+                more += f", +{r.unnamed_engines()} not named"
+            votes = (r.virustotal_votes("malicious") or 0) + (r.virustotal_votes("suspicious") or 0)
+            t.add_row(
+                Text(r.ioc.value[:60] + ("…" if len(r.ioc.value) > 60 else "")),
+                f"{max(votes, len(engines))}/{r.total_scanners}",
+                Text(", ".join(engines[:limit]) + more),
+            )
     return t
 
 
-def _build_cve_table(results: List[EnrichmentResult]) -> Table:
-    t = Table(
-        title="⚠️   CVE Results",
-        box=box.ROUNDED,
-        show_lines=True,
-        border_style="red",
-        header_style="bold white on blue",
-    )
-    t.add_column("CVE ID",          style="bold red", min_width=18)
-    t.add_column("Severity",        min_width=10,    justify="center")
-    t.add_column("CVSS",            justify="right",  min_width=8)
-    t.add_column("Published",       min_width=12)
-    t.add_column("Affected (sample)", min_width=30)
-    t.add_column("Description",     min_width=50,    no_wrap=False)
-
-    for r in results:
-        desc = (r.cve_description or "—")[:120] + ("…" if r.cve_description and len(r.cve_description) > 120 else "")
-        t.add_row(
-            r.ioc.value,
-            _verdict_text(r.verdict),
-            str(r.cvss_score) if r.cvss_score else "—",
-            r.published_date or "—",
-            "; ".join(r.affected_products[:3]) or "—",
-            desc,
-        )
-    return t
+def _print_evidence_notes(results: List[EnrichmentResult], limit: int = 10) -> None:
+    notes = [(r.ioc.value, " ".join(found)) for r in results if (found := r.evidence_notes())]
+    for value, note in notes[:limit]:
+        console.print(Text(f"⚠ {value[:60]}{'…' if len(value) > 60 else ''}: {note}", style="yellow"))
+    if len(notes) > limit:
+        console.print(f"[yellow]⚠ {len(notes) - limit} more IOC(s) have evidence warnings; see the JSON or Excel report.[/]")
 
 
 def _print_summary(results: List[EnrichmentResult]):
-    total     = len(results)
-    malicious = sum(1 for r in results if r.verdict in ("Malicious", "Critical"))
-    suspicious = sum(1 for r in results if r.verdict in ("Suspicious", "High", "Medium"))
-    clean     = sum(1 for r in results if r.verdict in ("Clean", "Low"))
-    unknown   = total - malicious - suspicious - clean
-
+    groups = [r.summary_group() for r in results]
     panels = [
-        Panel(f"[bold]{total}[/]",      title="Total IOCs",  border_style="blue"),
-        Panel(f"[bold red]{malicious}[/]",  title="Malicious",   border_style="red"),
-        Panel(f"[bold yellow]{suspicious}[/]", title="Suspicious", border_style="yellow"),
-        Panel(f"[bold green]{clean}[/]", title="Clean",       border_style="green"),
-        Panel(f"[dim]{unknown}[/]",      title="Unknown",     border_style="grey50"),
+        Panel(f"[{style}]{count}[/]", title=title, border_style=color)
+        for title, count, style, color in (
+            ("Total IOCs", len(results), "bold", "blue"),
+            ("Malicious / Critical", groups.count("malicious"), "bold red", "red"),
+            ("Suspicious / High-Medium", groups.count("suspicious"), "bold yellow", "yellow"),
+            ("Clean / Low", groups.count("clean"), "bold green", "green"),
+            ("Unknown", groups.count("unknown"), "dim", "grey50"),
+        )
     ]
     console.print()
     console.print(Columns(panels))

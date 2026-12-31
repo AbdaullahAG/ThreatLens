@@ -7,6 +7,7 @@ https://www.abuseipdb.com/api
 
 from src.models import IOC, IOCType, EnrichmentResult
 from src.enrichers.base import BaseEnricher
+from src.utils.dates import api_timestamp
 from src.utils.security import allowlisted_object, api_country, api_hostname, api_hostname_list, api_integer, api_text
 
 
@@ -31,23 +32,24 @@ class AbuseIPDBEnricher(BaseEnricher):
         )
 
         if not data or "data" not in data:
-            result.errors[self.name] = "No data returned"
-            return result
+            return self.fail(result, "No data returned")
 
         d = allowlisted_object(
             data.get("data"),
-            {"abuseConfidenceScore", "countryCode", "isp", "domain", "totalReports", "lastReportedAt", "usageType", "hostnames"},
+            {"abuseConfidenceScore", "countryCode", "isp", "domain", "totalReports", "lastReportedAt", "usageType", "hostnames", "isWhitelisted"},
         )
         score = api_integer(d.get("abuseConfidenceScore"), maximum=100)
         if score is None:
-            result.errors[self.name] = "Provider response did not match the supported schema"
-            return result
+            return self.fail(result, "Provider response did not match the supported schema")
         result.abuse_score = score
         result.country = api_country(d.get("countryCode"))
         result.isp = api_text(d.get("isp"))
         result.domain = api_hostname(d.get("domain"))
         result.total_reports = api_integer(d.get("totalReports")) or 0
         result.last_reported = api_text(d.get("lastReportedAt"), max_length=64)
+        reported_at = api_timestamp(d.get("lastReportedAt"))
+        if reported_at:
+            result.evidence_dates[self.name] = reported_at
         result.usage_type = api_text(d.get("usageType"), max_length=128)
         result.hostnames = api_hostname_list(d.get("hostnames"), max_items=100)
 
@@ -58,5 +60,6 @@ class AbuseIPDBEnricher(BaseEnricher):
             "isp": result.isp,
             "usage_type": result.usage_type,
             "total_reports": result.total_reports,
+            "allow_listed": d.get("isWhitelisted") is True,
         }
         return result

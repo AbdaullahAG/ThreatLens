@@ -8,7 +8,9 @@ import math
 import re
 import unicodedata
 from typing import Any, Iterable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
+
+import idna
 
 from src.models import IOC, IOCType
 
@@ -20,23 +22,41 @@ class IOCValidationError(ValueError):
 _HASH_LENGTHS = {32, 40, 64}
 _CVE_RE = re.compile(r"^CVE-(?:1999|2\d{3})-\d{4,7}$", re.IGNORECASE)
 _DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$",
+    r"^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}$",
     re.IGNORECASE,
 )
+# Browsers and resolvers read a host whose last label is a number as an IP.
+_NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*", re.IGNORECASE)
+# Names that only exist inside a network; reverse-DNS names carry an IP.
+_INTERNAL_SUFFIXES = {
+    "local", "localdomain", "localhost", "internal", "intranet", "private", "lan", "home", "corp", "arpa",
+}
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
-_SENSITIVE_QUERY_MARKERS = (
-    "token", "secret", "password", "passwd", "authorization", "auth",
-    "credential", "session", "signature", "apikey", "accesskey", "jwt", "code",
-)
-_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+# Query parameters that carry credentials. The first group matches as a word
+# inside a longer name ("X-Amz-Signature", "accessToken"), the second only as
+# the whole name, because these words are common in harmless names.
+_SENSITIVE_QUERY_WORDS = {
+    "token", "secret", "password", "passwd", "passphrase", "authorization", "auth", "credential",
+    "credentials", "session", "sessionid", "signature", "apikey", "accesskey", "jwt",
+}
+_SENSITIVE_QUERY_NAMES = {
+    "code", "key", "sig", "sid", "pwd", "pass", "pin", "otp", "phpsessid", "jsessionid", "authkey",
+    "authcode", "privatekey", "secretkey", "accesskeyid",
+}
+# Spaces and parentheses occur in names used as keys, such as "Criminal IP".
+_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-][A-Za-z0-9_.:() -]{0,127}$")
 _CVE_FIELD_RE = re.compile(r"^CVE-(?:1999|2\d{3})-\d{4,7}$", re.IGNORECASE)
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization)[\"']?\s*[:=]\s*[\"']?)([^&\s,\"']+)"
+)
+_SECRET_PARAMETER_RE = re.compile(
+    r"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd)=)([^&\s,\"'<>]{6,})"
 )
 _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 _SENSITIVE_FIELD_RE = re.compile(
     r"(?i)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|authorization|auth[_-]?token|hec[_-]?token)"
 )
+_MAX_CELL_LENGTH = 32_767  # Excel's limit
 MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
@@ -44,23 +64,47 @@ def _contains_controls(value: str) -> bool:
     return any(unicodedata.category(char) == "Cc" for char in value)
 
 
+def _replace_unencodable(value: str) -> str:
+    """Replace lone surrogates and noncharacters, which break files and terminals."""
+    return "".join(
+        "\ufffd" if 0xD800 <= ord(char) <= 0xDFFF or 0xFDD0 <= ord(char) <= 0xFDEF or ord(char) & 0xFFFE == 0xFFFE
+        else char
+        for char in value
+    ) if not value.isascii() else value
+
+
 def _validate_ip(value: str, allow_private: bool) -> str:
     try:
         address = ipaddress.ip_address(value)
     except ValueError as exc:
         raise IOCValidationError("IP address is invalid") from exc
-    if not allow_private and not address.is_global:
+    if not allow_private and (not address.is_global or address.is_multicast):
         raise IOCValidationError("non-public IP addresses require --allow-private-iocs")
     return str(address)
 
 
-def _validate_domain(value: str) -> str:
+def _idna_ascii(value: str) -> str:
+    """ASCII form of a host name as browsers resolve it ("straße.de" keeps its ß)."""
+    if value.isascii():
+        return value.lower()
     try:
-        domain = value.strip().rstrip(".").encode("idna").decode("ascii").lower()
+        return idna.encode(value, uts46=True).decode("ascii").lower()
+    except idna.IDNAError:
+        return value.encode("idna").decode("ascii").lower()  # older names, such as emoji
+
+
+def _validate_domain(value: str, allow_private: bool = False) -> str:
+    try:
+        domain = _idna_ascii(value.strip().rstrip("."))
     except UnicodeError as exc:
         raise IOCValidationError("domain cannot be IDNA-normalised") from exc
     if not _DOMAIN_RE.fullmatch(domain) or ".." in domain:
         raise IOCValidationError("domain is invalid")
+    suffix = domain.rsplit(".", 1)[-1]
+    if _NUMERIC_LABEL_RE.fullmatch(suffix):
+        raise IOCValidationError("domain is an IP address; investigate it as an IP")
+    if not allow_private and suffix in _INTERNAL_SUFFIXES:
+        raise IOCValidationError("internal host names require --allow-private-iocs")
     return domain
 
 
@@ -77,13 +121,14 @@ def _validate_url(value: str, allow_private: bool) -> str:
         raise IOCValidationError("URLs with credentials are not accepted")
     host = parsed.hostname
     try:
-        _validate_ip(host, allow_private)
-        normalized_host = host
+        normalized_host = _validate_ip(host, allow_private)
+        if ":" in normalized_host:
+            normalized_host = f"[{normalized_host}]"
     except IOCValidationError:
         # A non-IP hostname is validated as a domain. An invalid IP-like host fails here.
         if re.fullmatch(r"[0-9a-fA-F:.]+", host):
             raise
-        normalized_host = _validate_domain(host)
+        normalized_host = _validate_domain(host, allow_private)
     try:
         port = parsed.port
     except ValueError as exc:
@@ -104,7 +149,7 @@ def validate_ioc(value: str, ioc_type: IOCType, *, allow_private: bool = False) 
     if ioc_type == IOCType.IP:
         return _validate_ip(value, allow_private)
     if ioc_type == IOCType.DOMAIN:
-        return _validate_domain(value)
+        return _validate_domain(value, allow_private)
     if ioc_type == IOCType.URL:
         return _validate_url(value, allow_private)
     if ioc_type == IOCType.HASH:
@@ -118,26 +163,43 @@ def validate_ioc(value: str, ioc_type: IOCType, *, allow_private: bool = False) 
     raise IOCValidationError("unsupported IOC type")
 
 
+def _is_sensitive_parameter(name: str) -> bool:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", unquote_plus(name))
+    words = [word for word in re.split(r"[^a-z0-9]+", spaced.lower()) if word]
+    joined = "".join(words)
+    return (
+        joined in _SENSITIVE_QUERY_NAMES
+        or any(word in _SENSITIVE_QUERY_WORDS for word in words)
+        or joined.endswith(("token", "secret", "password", "apikey", "accesskey", "sessionid"))
+    )
+
+
+def sensitive_parameters(url: str) -> list[str]:
+    """Names of the query parameters that ``sanitize_ioc_for_external`` removes."""
+    names = [segment.partition("=")[0] for segment in re.split("[&;]", urlsplit(url).query)]
+    return sorted({name for name in names if name and _is_sensitive_parameter(name)})
+
+
 def sanitize_ioc_for_external(ioc: IOC) -> IOC:
     """Return an IOC copy with sensitive URL query parameters removed.
 
-    The caller keeps the original IOC for local output and storage. Only the
-    copy passed to external providers is sanitized.
+    Everything else stays byte for byte, because providers identify a URL by
+    its exact text. The terminal and the local database keep the original.
     """
     if ioc.ioc_type != IOCType.URL:
         return IOC(value=ioc.value, ioc_type=ioc.ioc_type)
 
     parsed = urlsplit(ioc.value)
-    safe_query = []
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        normalized_key = re.sub(r"[^a-z0-9]", "", key.lower())
-        if any(marker in normalized_key for marker in _SENSITIVE_QUERY_MARKERS):
-            continue
-        safe_query.append((key, value))
-
-    safe_value = urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urlencode(safe_query, doseq=True), "")
-    )
+    query = parsed.query
+    if sensitive_parameters(ioc.value):
+        pieces = re.split("([&;])", query)
+        kept = ""
+        for index in range(0, len(pieces), 2):
+            if _is_sensitive_parameter(pieces[index].partition("=")[0]):
+                continue
+            kept += (pieces[index - 1] if kept else "") + pieces[index]
+        query = kept
+    safe_value = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
     return IOC(value=safe_value, ioc_type=ioc.ioc_type)
 
 
@@ -203,25 +265,34 @@ def bounded_response_bytes(response: Any, max_bytes: int) -> bytes | None:
             close()
 
 
-def bounded_json_response(response: Any, max_bytes: int = MAX_API_RESPONSE_BYTES) -> dict | None:
-    """Read and validate a bounded JSON object from an HTTP response."""
+def bounded_json_response(
+    response: Any, max_bytes: int = MAX_API_RESPONSE_BYTES, only: frozenset[str] | None = None
+) -> dict | None:
+    """Read and validate a bounded JSON object from an HTTP response.
+
+    ``only`` names the top-level fields to keep. The rest is dropped before
+    the structural limits apply, for providers whose large responses hold a
+    small part this client uses.
+    """
     try:
         body = bounded_response_bytes(response, max_bytes)
         if body is None:
             return None
         payload = json.loads(body)
-    except (ValueError, TypeError, json.JSONDecodeError):
+    except (ValueError, TypeError, RecursionError):
         return None
 
     if not isinstance(payload, dict):
         return None
+    if only is not None:
+        payload = {key: value for key, value in payload.items() if key in only}
     return _validate_json_tree(payload)
 
 
 def _validate_json_tree(value: Any, *, depth: int = 0, budget: list[int] | None = None) -> Any:
     """Allow bounded JSON primitives and safe key syntax from provider payloads."""
     if budget is None:
-        budget = [50_000]
+        budget = [500_000]  # generous for real answers; their size is capped before parsing
     budget[0] -= 1
     if budget[0] < 0 or depth > 24:
         raise ValueError("provider response exceeds structural limits")
@@ -232,8 +303,10 @@ def _validate_json_tree(value: Any, *, depth: int = 0, budget: list[int] | None 
             raise ValueError("provider response contains a non-finite number")
         return value
     if isinstance(value, str):
-        if len(value) > 65_536:
-            raise ValueError("provider response string exceeds field limit")
+        # Cut, not refused: one long field, such as a web page in a Shodan
+        # banner, must not lose the rest of the answer. No field used here is
+        # this long, and api_text() rejects whatever is over its own limit.
+        value = _replace_unencodable(value[:65_536])
         return "".join(ch for ch in value if ch in "\t\n\r" or ord(ch) >= 32)
     if isinstance(value, list):
         if len(value) > 10_000:
@@ -263,6 +336,18 @@ def api_text(value: Any, *, max_length: int = 2_048) -> str | None:
     if not isinstance(value, str) or len(value) > max_length or _contains_controls(value):
         return None
     return value
+
+
+def api_paragraph(value: Any, *, max_length: int = 16_384) -> str | None:
+    """Accept descriptive text, joining its lines with single spaces."""
+    return api_text(" ".join(value.split()), max_length=max_length) if isinstance(value, str) else None
+
+
+def api_asn(value: Any) -> str | None:
+    """Return an AS number as "AS13335", with or without its owner's name."""
+    text = str(value) if isinstance(value, int) and not isinstance(value, bool) else api_text(value, max_length=512)
+    match = re.match(r"(?:AS)?(\d{1,10})\b", text or "", re.IGNORECASE)
+    return f"AS{match.group(1)}" if match else None
 
 
 def api_country(value: Any) -> str | None:
@@ -371,7 +456,13 @@ def sanitize_sensitive_data(value: Any, secrets: Iterable[str] = ()) -> Any:
     """Recursively redact configured secrets and credential-like URL parameters."""
     secret_values = tuple(secrets)
     if isinstance(value, str):
-        sanitized = redact_secrets(value, *secret_values)
+        sanitized = value
+        for secret in secret_values:
+            if secret:
+                sanitized = sanitized.replace(secret, "[REDACTED]")
+        # Unlike a diagnostic, a report is not searched for words such as
+        # "token:", which are ordinary text in vulnerability descriptions.
+        sanitized = _BEARER_RE.sub(r"\1[REDACTED]", _SECRET_PARAMETER_RE.sub(r"\1[REDACTED]", sanitized))
         try:
             parsed = urlsplit(sanitized)
             if parsed.scheme in {"http", "https"} and parsed.hostname:
@@ -411,15 +502,23 @@ def has_control_characters(value: str) -> bool:
     return _contains_controls(value)
 
 
+# A spreadsheet reads these words as calculation errors.
+_ERROR_LITERALS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
+
+
 def spreadsheet_value(value: object) -> object:
     """Neutralise formulas after leading whitespace while retaining numbers."""
     if not isinstance(value, str):
         return value
-    cleaned = value.replace("\x00", "")
+    cleaned = _replace_unencodable(value.replace("\x00", ""))
+    if len(cleaned) > _MAX_CELL_LENGTH:
+        cleaned = cleaned[:_MAX_CELL_LENGTH - 20] + "… [shortened]"
     # Spreadsheet programs may ignore leading whitespace/control characters
     # when deciding whether a cell begins with a formula. Prefix the original
     # value so the displayed content is preserved while the formula is inert.
-    return f"'{cleaned}" if cleaned.lstrip().startswith(_FORMULA_PREFIXES) else cleaned
+    if cleaned.lstrip().startswith(_FORMULA_PREFIXES) or cleaned in _ERROR_LITERALS:
+        return f"'{cleaned}"
+    return cleaned
 
 
 def redact_secrets(value: object, *secrets: str | None) -> str:

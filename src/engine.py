@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -15,12 +16,13 @@ from pathlib import Path
 from typing import List
 
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from src.models import IOC, EnrichmentResult, IOCType
+from src.models import SOURCE_NAMES, IOC, EnrichmentResult, IOCType
 from src.parsers.ioc_parser import IOCParser
 from src.enrichers.registry import build_enrichers, enrich_ioc
 from src.reporters.terminal_display import display_results
@@ -50,6 +52,7 @@ class ThreatLensEngine:
         self.store = InvestigationStore(args.cache_path)
         self.request_budget = RequestBudget(config.max_requests)
         self._watchlist_scan_invalid = False
+        self._interrupted = False
 
     def run(self) -> bool:
         try:
@@ -61,11 +64,15 @@ class ThreatLensEngine:
                 self._display_watchlist()
                 return True
             if getattr(self.args, "watchlist_remove", None):
-                self._remove_from_watchlist(self.args.watchlist_remove)
-                return True
+                return self._remove_from_watchlist(self.args.watchlist_remove)
 
             if getattr(self.args, 'import_assets', None):
-                self._import_assets()
+                # Deciding from an older inventory would look like an answer
+                # about the new one.
+                if not self._import_assets():
+                    return False
+                if not self._has_ioc_input():
+                    return True
 
             # 1. Collect IOCs
             iocs = self._collect_iocs()
@@ -73,7 +80,7 @@ class ThreatLensEngine:
                 if getattr(self.args, "watchlist_scan", False):
                     if self._watchlist_scan_invalid:
                         return False
-                    console.print("[yellow]The local watchlist is empty; nothing to scan.[/]")
+                    console.print("[yellow]The local watchlist has nothing to scan.[/]")
                     return True
                 console.print("[yellow]⚠  No valid IOCs found to investigate.[/]")
                 return False
@@ -118,6 +125,12 @@ class ThreatLensEngine:
             else:
                 api_names = ", ".join(e.name for e in enrichers)
                 console.print(f"[green]✓[/] Active APIs: [cyan]{api_names}[/]\n")
+                for ioc_type in sorted({ioc.ioc_type.value for ioc in iocs}):
+                    if not any(ioc_type in {kind.value for kind in e.supports} for e in enrichers):
+                        console.print(
+                            f"[yellow]⚠ No active source can look up {ioc_type} indicators.[/] "
+                            "Add a key in config/keys.env, or check --apis."
+                        )
 
             if getattr(self.args, "privacy_preview", False):
                 self._display_privacy_preview(iocs, enrichers, privacy_mode)
@@ -129,48 +142,76 @@ class ThreatLensEngine:
 
             # 3. Enrich with progress bar
             results = self._run_enrichment(iocs, enrichers)
-            self._display_history_comparison(results)
+            succeeded = not self._interrupted
+            if self._interrupted:
+                console.print(f"[yellow]⚠ Interrupted: {len(results)} of {len(iocs)} IOCs were looked up.[/]")
+                if not results:
+                    return False
 
-            watchlist_changes = self._record_watchlist_observations(
-                results, persist=not getattr(self.args, "no_history", False)
-            )
+            # 4. Save first: nothing that goes wrong while displaying may
+            # cost results that were already looked up.
+            keep_history = not getattr(self.args, "no_history", False)
+            investigation_id, watchlist_changes = str(uuid.uuid4()), []
+            try:
+                self._display_history_comparison(results)
+                watchlist_changes = self._record_watchlist_observations(results, persist=keep_history)
+                if keep_history:
+                    investigation_id = self.store.record_investigation(results)
+            except (sqlite3.Error, ValueError) as exc:
+                succeeded = keep_history = False
+                console.print(Text(f"✗ This run could not be saved to the local history: {exc}", style="red"))
+            decision_cards = self._build_decision_cards(results) if getattr(self.args, 'decision_cards', False) else []
+            saved: list[tuple[str, str]] = []
+            if not self.args.no_report:
+                saved, reports_saved = self._save_reports(results, investigation_id, decision_cards)
+                succeeded = succeeded and reports_saved
 
-            # 4. Terminal display
+            # 5. Terminal display
             if results:
                 display_results(results)
             self._display_watchlist_changes(watchlist_changes)
-
-            if getattr(self.args, "no_history", False):
-                investigation_id = str(uuid.uuid4())
-                console.print("[dim]Investigation history storage disabled for this run.[/]")
-            else:
-                investigation_id = self.store.record_investigation(results)
+            if keep_history:
                 console.print(f"[dim]Investigation recorded locally: {investigation_id}[/]")
+            elif getattr(self.args, "no_history", False):
+                console.print("[dim]Investigation history storage disabled for this run.[/]")
+            if decision_cards:
+                self._display_decision_cards(decision_cards)
+            for name, path in saved:
+                console.print(Text.assemble((f"✓ {name} report saved: ", "green"), (path, "bold")))
 
-            # 5. CVE Decision Cards (optional)
-            decision_cards = self._build_decision_cards(results) if getattr(self.args, 'decision_cards', False) else []
-
-            # 6. Save reports
-            if not self.args.no_report:
-                self._save_reports(results)
-
-            # 7. SIEM export (optional, opt-in)
+            # 6. SIEM export (optional, opt-in)
             if getattr(self.args, 'export', None):
-                self._export_results(results)
+                succeeded = self._export_results(results, investigation_id) and succeeded
 
-            # 8. Evidence pack (optional)
+            # 7. Evidence pack (optional)
             if getattr(self.args, 'evidence_pack', False):
-                self._build_evidence_pack(investigation_id, results, decision_cards)
+                try:
+                    self._build_evidence_pack(investigation_id, results, decision_cards)
+                except (OSError, ValueError) as exc:
+                    succeeded = False
+                    reason = redact_secrets(exc, *self.config.secret_values())
+                    console.print(Text(f"✗ Evidence pack could not be saved: {reason}", style="red"))
 
-            return True
+            if privacy_mode != "local-only" and results and not any(result.sources for result in results):
+                if any(result.failed_sources for result in results):
+                    console.print("[red]✗ No source answered, so nothing could be assessed.[/]")
+                    return False
+            return succeeded
 
         except KeyboardInterrupt:
             console.print("\n[yellow]⚠  Interrupted by user.[/]")
             return False
         except Exception as e:
-            console.print("[red]✗ Investigation failed. See the application log for a redacted diagnostic.[/]")
-            self.logger.error("Engine error: %s", redact_secrets(e, *self.config.secret_values()))
+            reason = redact_secrets(e, *self.config.secret_values())
+            console.print(Text(f"✗ Investigation failed: {reason}", style="red"))
+            self.logger.debug("Engine error", exc_info=True)
             return False
+
+    def _has_ioc_input(self) -> bool:
+        return bool(
+            self.args.ip or self.args.domain or self.args.hash or self.args.cve or self.args.file
+            or getattr(self.args, "watchlist_scan", False)
+        )
 
     def _run_history_command(self) -> bool | None:
         """Handle standalone search, timeline, retention, delete, and export actions."""
@@ -180,7 +221,7 @@ class ThreatLensEngine:
                 console.print("[green]Deleted the selected local investigation.[/]")
             else:
                 console.print("[yellow]No investigation matched that ID.[/]")
-            return True
+            return removed
 
         prune_days = getattr(self.args, "history_prune_days", None)
         if prune_days is not None:
@@ -197,15 +238,17 @@ class ThreatLensEngine:
             self._warn_history_index_limit()
             type_name, separator, value = raw_ioc.partition(":")
             try:
-                ioc_type = IOCType(type_name)
+                ioc_type = {item.value.lower(): item for item in IOCType}[type_name.strip().lower()]
                 if not separator or not value:
                     raise ValueError("IOC must use TYPE:VALUE format")
                 ioc = IOC(value=value, ioc_type=ioc_type)
                 timeline = self.store.ioc_history(ioc, limit=getattr(self.args, "history_limit", 50))
                 from src.reporters.history import display_history, display_related_iocs
                 display_history(timeline, title=f"Saved timeline: {ioc.ioc_type.value} {ioc.value}")
+                if self.store.history_truncated:
+                    console.print("[yellow]⚠ Older observations exist; raise --history-limit to see them.[/]")
                 display_related_iocs(self.store.related_iocs(ioc))
-            except ValueError:
+            except (KeyError, ValueError):
                 console.print("[red]Invalid IOC. Use a supported TYPE:VALUE and a valid IOC value.[/]")
                 return False
             return True
@@ -237,6 +280,12 @@ class ThreatLensEngine:
             console.print("[red]History query rejected. Check the query, filters, date range, and limit.[/]")
             return False
 
+        if self.store.history_truncated:
+            console.print(
+                f"[yellow]⚠ Only the newest {len(rows)} matching observations are included; "
+                "raise --history-limit (up to 500) or narrow the filters.[/]"
+            )
+
         if export_path:
             try:
                 destination = Path(export_path).expanduser()
@@ -259,7 +308,7 @@ class ThreatLensEngine:
                 with destination.open("x", encoding="utf-8", newline="\n") as handle:
                     json.dump(document, handle, indent=2, ensure_ascii=False)
                     handle.write("\n")
-                console.print(f"[green]Exported {len(rows)} redacted history observation(s) to {destination}.[/]")
+                console.print(f"[green]Exported {len(rows)} redacted history observation(s) to {escape(str(destination))}.[/]")
             except (OSError, ValueError) as exc:
                 self.logger.warning("History export rejected: %s", redact_secrets(exc, *self.config.secret_values()))
                 console.print("[red]History export failed. Choose a new filename in an existing directory.[/]")
@@ -281,9 +330,9 @@ class ThreatLensEngine:
         """Show prior verdict and source context before saving the current observations."""
         comparisons: list[tuple[EnrichmentResult, dict]] = []
         for result in results:
-            previous = self.store.ioc_history(result.ioc, limit=1)
+            previous = self.store.latest_observation(result.ioc)
             if previous:
-                comparisons.append((result, previous[0]))
+                comparisons.append((result, previous))
         if not comparisons:
             return
 
@@ -305,7 +354,7 @@ class ThreatLensEngine:
             )
         console.print(table)
 
-    def _import_assets(self) -> None:
+    def _import_assets(self) -> bool:
         """Import an asset inventory CSV, replacing any previous import."""
         from src.assets.importer import AssetImportError, AssetImporter
 
@@ -317,11 +366,27 @@ class ThreatLensEngine:
         try:
             result = importer.import_file(self.args.import_assets)
         except AssetImportError as exc:
-            self.logger.warning("Asset import rejected: %s", redact_secrets(exc, *self.config.secret_values()))
-            console.print("[red]✗ Asset import failed validation or could not be read safely.[/]")
-            return
+            reason = redact_secrets(exc, *self.config.secret_values())
+            console.print(Text.assemble(
+                ("✗ Asset import failed: ", "red"), reason, ". The previously imported inventory was kept.",
+            ))
+            return False
 
-        count = self.store.replace_assets(result.assets, source_file=self.args.import_assets)
+        for line, reason in result.skipped_rows[:10]:
+            console.print(Text(f"  Line {line} was not imported: {reason}", style="yellow"))
+        if len(result.skipped_rows) > 10:
+            console.print(f"  [yellow]… and {len(result.skipped_rows) - 10} more line(s)[/]")
+        for note in result.notes:
+            console.print(Text(f"  {note}", style="dim"))
+        if not result.assets:
+            console.print(
+                f"[red]✗ No valid asset rows found ({len(result.skipped_rows)} skipped); "
+                "the previously imported inventory was kept.[/]"
+            )
+            return False
+
+        unread = len(result.skipped_rows) + result.rows_over_limit
+        count = self.store.replace_assets(result.assets, source_file=self.args.import_assets, unread_rows=unread)
         note = f" ([yellow]{len(result.skipped_rows)} row(s) skipped[/])" if result.skipped_rows else ""
         console.print(f"[green]✓[/] Imported [cyan]{count}[/] asset(s){note}")
         if result.truncated:
@@ -329,6 +394,12 @@ class ThreatLensEngine:
                 f"[yellow]⚠ Asset row limit ({self.config.max_asset_rows}) reached; "
                 f"remaining rows were skipped.[/]"
             )
+        if unread:
+            console.print(
+                "[yellow]⚠ Assets that were not imported are unknown to ThreatLens, so no CVE will be "
+                "called \"Not affected\" until they are fixed and imported again.[/]"
+            )
+        return True
 
     def _display_watchlist(self) -> None:
         entries = self.store.list_watchlist()
@@ -345,10 +416,10 @@ class ThreatLensEngine:
                 datetime.fromtimestamp(entry["expires_at"], timezone.utc).isoformat()
                 if entry["expires_at"] else "Never"
             )
-            table.add_row(entry["ioc_type"], entry["ioc_value"], entry["added_at"], expires)
+            table.add_row(entry["ioc_type"], Text(entry["ioc_value"]), entry["added_at"], expires)
         console.print(table)
 
-    def _remove_from_watchlist(self, raw_entries: list[str]) -> None:
+    def _remove_from_watchlist(self, raw_entries: list[str]) -> bool:
         type_map = {ioc_type.value.lower(): ioc_type for ioc_type in IOCType}
         iocs = []
         try:
@@ -366,9 +437,10 @@ class ThreatLensEngine:
         except IOCValidationError as exc:
             self.logger.warning("Watchlist removal rejected: %s", redact_secrets(exc, *self.config.secret_values()))
             console.print("[red]✗ Watchlist removal rejected; check IOC type and value.[/]")
-            return
+            return False
         removed = self.store.remove_watchlist_iocs(iocs)
         console.print(f"[green]✓ Removed {removed} watchlist entr(y/ies).[/]")
+        return True
 
     def _display_privacy_preview(self, iocs: list[IOC], enrichers: list, privacy_mode: str) -> None:
         table = Table(title=f"Privacy Preview ({privacy_mode})", show_lines=True)
@@ -400,19 +472,26 @@ class ThreatLensEngine:
 
     @staticmethod
     def _display_watchlist_changes(changes: list[dict]) -> None:
-        changed = [item for item in changes if item["is_baseline"] or item["changed_fields"]]
+        for item in changes:
+            if item["unanswered"]:
+                names = ", ".join(SOURCE_NAMES.get(name, name) for name in item["unanswered"])
+                console.print(Text(
+                    f"⚠ Watchlist: {item['ioc']} was not compared, because {names} did not answer.", style="yellow"
+                ))
+        changed = [item for item in changes if item["is_baseline"] or item["changes"]]
         if not changed:
-            if changes:
+            if any(not item["unanswered"] for item in changes):
                 console.print("[dim]Watchlist checked; no monitored fields changed.[/]")
             return
         table = Table(title="Watchlist Changes", show_lines=True)
         table.add_column("IOC", overflow="fold")
-        table.add_column("Change")
-        table.add_column("Fields")
+        table.add_column("Change", overflow="fold")
         for item in changed:
-            state = "Baseline established" if item["is_baseline"] else "Changed"
-            fields = ", ".join(item["changed_fields"])
-            table.add_row(str(item["ioc"]), state, fields)
+            details = "Baseline established" if item["is_baseline"] else "\n".join(
+                f"{field}: {'—' if old is None else old} → {'—' if new is None else new}"
+                for field, old, new in item["changes"]
+            )
+            table.add_row(Text(str(item["ioc"])), Text(details))
         console.print(table)
 
     def _build_decision_cards(self, results: List[EnrichmentResult]) -> list:
@@ -422,78 +501,71 @@ class ThreatLensEngine:
         from src.models import IOCType
 
         assets = self.store.list_assets()
+        unread = self.store.unread_asset_rows()
         cards = []
         for result in results:
             if result.ioc.ioc_type != IOCType.CVE:
                 continue
-            context = correlate(result, assets)
+            context = correlate(result, assets, unread_rows=unread)
             cards.append(decide(result, context))
 
-        if cards:
-            lines = "\n".join(f"[bold]{c.cve_id}[/]: [cyan]{c.decision.value}[/] — {c.reasons[0]}" for c in cards)
-            console.print(Panel(lines, title="[bold blue]CVE Decision Cards[/]", border_style="blue"))
         return cards
 
-    def _export_results(self, results: List[EnrichmentResult]) -> None:
+    @staticmethod
+    def _display_decision_cards(cards: list) -> None:
+        body = Text()
+        for index, card in enumerate(cards):
+            body.append("\n\n" if index else "")
+            body.append(card.cve_id, style="bold")
+            body.append(": ")
+            body.append(card.decision.value, style="bold cyan")
+            for reason in card.reasons:
+                body.append(f"\n  • {reason}", style="yellow" if reason == card.exposure_note else "")
+        console.print(Panel(body, title="[bold blue]CVE Decision Cards[/]", border_style="blue"))
+
+    def _export_results(self, results: List[EnrichmentResult], investigation_id: str) -> bool:
         """Send results to opted-in, configured SIEM destinations."""
         from src.exporters.dispatcher import build_exporters, export_results
 
         exporters = build_exporters(
             self.config, selected=self.args.export, verify_tls=not getattr(self.args, "export_insecure_tls", False)
         )
-        if not exporters:
+        ready = {exporter.name for exporter in exporters}
+        skipped = [name for name in dict.fromkeys(self.args.export) if name not in ready]
+        if skipped:
             console.print(
-                "[yellow]⚠ No configured SIEM exporters match --export; "
-                "check the relevant settings in config/keys.env.[/]"
+                f"[red]✗ Not exported to {', '.join(skipped)}: its settings in config/keys.env "
+                "are missing or invalid.[/]"
             )
-            return
 
+        succeeded = not skipped
         safe_results = [sanitize_result_for_output(result, self.config.secret_values()) for result in results]
-        for outcome in export_results(exporters, safe_results):
+        for outcome in export_results(exporters, safe_results, investigation_id) if exporters else []:
             if outcome.success:
                 console.print(f"[green]✓ Exported {outcome.sent} event(s) to {outcome.exporter}[/]")
             else:
-                console.print(f"[red]✗ Export to {outcome.exporter} failed:[/] {outcome.error}")
+                succeeded = False
+                console.print(Text.assemble((f"✗ Export to {outcome.exporter} failed: ", "red"), str(outcome.error)))
+        return succeeded
 
     def _build_evidence_pack(self, investigation_id: str, results: List[EnrichmentResult], decision_cards: list) -> None:
         from src.evidence.pack import EvidencePackBuilder
-        from src.decision.asset_correlation import correlate
-        from src.models import IOCType
 
-        assets = []
-        if decision_cards:
-            card_cves = {card.cve_id for card in decision_cards}
-            inventory = self.store.list_assets()
-            seen_assets: set[tuple] = set()
-            for result in results:
-                if result.ioc.ioc_type != IOCType.CVE or result.ioc.value not in card_cves:
-                    continue
-                for asset in correlate(result, inventory).matched_assets:
-                    # Exclude database bookkeeping and inventory file paths
-                    # from the portable evidence artifact.
-                    evidence_asset = {
-                        key: asset.get(key)
-                        for key in (
-                            "hostname", "ip_address", "criticality",
-                            "internet_facing", "owner", "product",
-                        )
-                    }
-                    identity = (
-                        asset.get("id"),
-                        evidence_asset["hostname"],
-                        evidence_asset["ip_address"],
-                    )
-                    if identity not in seen_assets:
-                        seen_assets.add(identity)
-                        assets.append(evidence_asset)
+        # Each asset once, with every CVE that concerns it.
+        assets: dict[str, dict] = {}
+        for card in decision_cards:
+            for asset in card.assets:
+                details = {key: value for key, value in asset.items() if key != "match"}
+                entry = assets.setdefault(json.dumps(details, sort_keys=True), {**details, "cves": {}})
+                entry["cves"][card.cve_id] = asset["match"]
         path = EvidencePackBuilder(output_dir=self.args.output).build(
             investigation_id,
             results,
             decision_cards=decision_cards or None,
-            matched_assets=assets or None,
+            matched_assets=list(assets.values()) or None,
             secrets=self.config.secret_values(),
         )
-        console.print(f"[green]✓ Evidence pack saved:[/] [bold]{path}[/]")
+        console.print(Text.assemble(("✓ Evidence pack saved: ", "green"), (str(path), "bold")))
 
     def _collect_iocs(self) -> List[IOC]:
         """Gather IOCs from CLI arguments and/or log file."""
@@ -503,33 +575,34 @@ class ThreatLensEngine:
                 or getattr(self.args, "allow_private_iocs", False)
             )
             iocs = []
-            try:
-                entries = self.store.list_watchlist()
-                if len(entries) > self.config.max_iocs:
-                    console.print(
-                        f"[yellow]⚠ Watchlist scan limited to {self.config.max_iocs} IOCs; "
-                        f"{len(entries) - self.config.max_iocs} entries were skipped.[/]"
-                    )
-                for entry in entries[:self.config.max_iocs]:
-                    ioc_type = IOCType(entry["ioc_type"])
-                    iocs.append(
-                        IOC(
-                            validate_ioc(entry["ioc_value"], ioc_type, allow_private=allow_private),
-                            ioc_type,
-                        )
-                    )
-            except (IOCValidationError, ValueError) as exc:
-                self._watchlist_scan_invalid = True
+            blocked = []
+            entries = self.store.list_watchlist()
+            if len(entries) > self.config.max_iocs:
                 console.print(
-                    f"[red]✗ Watchlist scan stopped:[/] {exc}. "
-                    "Use --allow-private-iocs to send private or reserved IOCs to providers."
+                    f"[yellow]⚠ Watchlist scan limited to {self.config.max_iocs} IOCs; "
+                    f"{len(entries) - self.config.max_iocs} entries were skipped.[/]"
                 )
-                return []
+            for entry in entries[:self.config.max_iocs]:
+                try:
+                    ioc_type = IOCType(entry["ioc_type"])
+                    iocs.append(IOC(
+                        validate_ioc(entry["ioc_value"], ioc_type, allow_private=allow_private), ioc_type,
+                    ))
+                except (IOCValidationError, ValueError):
+                    blocked.append(entry["ioc_value"])
+            if blocked:
+                console.print(Text(
+                    f"⚠ Not scanned, because these are private or reserved: {', '.join(blocked[:10])}"
+                    + (f" and {len(blocked) - 10} more" if len(blocked) > 10 else "")
+                    + ". --allow-private-iocs would send them to the providers.", style="yellow",
+                ))
+                self._watchlist_scan_invalid = not iocs
             return iocs
         iocs: List[IOC] = []
-        parser = IOCParser(self.config.max_file_bytes, self.config.max_iocs)
+        parser = IOCParser(self.config.max_file_bytes, self.config.max_iocs, self.args.allow_private_iocs)
 
         # Explicit CLI inputs
+        rejected: list[tuple[str, str]] = []
         explicit = IOCParser.from_args(
             ips=self.args.ip,
             domains=self.args.domain,
@@ -537,7 +610,10 @@ class ThreatLensEngine:
             cves=self.args.cve,
             allow_private=self.args.allow_private_iocs,
             max_iocs=self.config.max_iocs,
+            rejected=rejected,
         )
+        for value, reason in rejected:
+            console.print(Text(f"⚠ Skipped {value[:100]!r}: {reason}", style="yellow"))
         provided_count = sum(len(values or []) for values in (self.args.ip, self.args.domain, self.args.hash, self.args.cve))
         if provided_count > self.config.max_iocs:
             console.print(f"[yellow]⚠ Explicit IOC inputs limited to {self.config.max_iocs} values.[/]")
@@ -563,8 +639,14 @@ class ThreatLensEngine:
                     f"[dim](skipped {s['ignored_private_ips']} private IPs)[/]"
                 )
                 iocs.extend(parse_result.iocs)
+                if parse_result.file_names:
+                    names = ", ".join(parse_result.file_names[:5])
+                    console.print(Text(
+                        f"  Skipped {len(parse_result.file_names)} name(s) that look like files ({names}); "
+                        "use -d if one is a domain.", style="dim",
+                    ))
                 if parse_result.truncated:
-                    console.print(f"[yellow]⚠ IOC limit ({self.config.max_iocs}) reached; remaining entries were skipped.[/]")
+                    console.print(f"[yellow]⚠ IOC limit ({self.config.max_iocs}) reached; remaining entries were skipped (see --max-iocs).[/]")
             else:
                 console.print(f"[blue]📂 Parsing log file ({log_format}).[/]")
                 log_result = self._parse_structured_log(log_format, self.args.file)
@@ -573,6 +655,11 @@ class ThreatLensEngine:
                     + (f"  [dim](skipped {log_result.malformed_lines} malformed lines)[/]" if log_result.malformed_lines else "")
                 )
                 iocs.extend(log_result.iocs)
+                if log_result.unrecognised:
+                    console.print(
+                        f"[yellow]⚠ No {log_format} event was recognised in this file; "
+                        "check --log-format, or try --log-format jsonl.[/]"
+                    )
                 if log_result.truncated:
                     console.print("[yellow]⚠ Log parsing limit reached; remaining entries were skipped.[/]")
 
@@ -580,7 +667,7 @@ class ThreatLensEngine:
         seen: set[str] = set()
         unique: List[IOC] = []
         for ioc in iocs:
-            key = f"{ioc.ioc_type}:{ioc.value.lower()}"
+            key = f"{ioc.ioc_type}:{ioc.value}"
             if key not in seen:
                 seen.add(key)
                 unique.append(ioc)
@@ -590,46 +677,45 @@ class ThreatLensEngine:
         return unique[:self.config.max_iocs]
 
     def _detect_log_format(self, path: str) -> str:
-        """Best-effort format sniffing for --log-format auto."""
-        lower = path.lower()
-        if "eve" in lower and lower.endswith(".json"):
-            return "suricata"
-        if "sysmon" in lower:
-            return "sysmon"
-        if lower.endswith((".jsonl", ".ndjson")):
-            return "jsonl"
+        """Recognise a log by its first lines, for --log-format auto."""
         from src.parsers.common import check_file_size
+        from src.parsers.ioc_parser import text_encoding
 
         try:
             check_file_size(path, self.config.max_file_bytes)
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                first_line = handle.readline(4096)
+            with open(path, "rb") as handle:
+                start = handle.read(64 * 1024)
         except OSError:
             return "text"
-        stripped = first_line.strip()
-        if stripped.startswith("#separator") or stripped.startswith("#fields"):
+        head = start.decode(text_encoding(start), errors="replace").lstrip()
+        if head.startswith(("#separator", "#fields")):
             return "zeek"
-        if stripped.startswith("{"):
-            return "jsonl"
-        return "text"
+        if not head.startswith(("{", "[{", "[\n", "[\r", "[ ")):
+            return "text"
+        if '"event_type"' in head:
+            return "suricata"
+        if any(name in head for name in ('"EventData"', '"event_data"', '"EventID"')):
+            return "sysmon"
+        return "jsonl"
 
     def _parse_structured_log(self, log_format: str, path: str):
-        max_bytes = self.config.max_file_bytes
-        max_lines = self.config.max_log_lines
-        max_iocs = self.config.max_iocs
+        limits = {
+            "max_file_bytes": self.config.max_file_bytes, "max_lines": self.config.max_log_lines,
+            "max_iocs": self.config.max_iocs, "allow_private": self.args.allow_private_iocs,
+        }
 
         if log_format == "zeek":
             from src.parsers.zeek import ZeekParser
-            return ZeekParser(max_file_bytes=max_bytes, max_lines=max_lines, max_iocs=max_iocs).parse_file(path)
+            return ZeekParser(**limits).parse_file(path)
         if log_format == "suricata":
             from src.parsers.suricata import SuricataParser
-            return SuricataParser(max_file_bytes=max_bytes, max_lines=max_lines, max_iocs=max_iocs).parse_file(path)
+            return SuricataParser(**limits).parse_file(path)
         if log_format == "sysmon":
             from src.parsers.sysmon import SysmonParser
-            return SysmonParser(max_file_bytes=max_bytes, max_lines=max_lines, max_iocs=max_iocs).parse_file(path)
+            return SysmonParser(**limits).parse_file(path)
         if log_format == "jsonl":
             from src.parsers.jsonl import JSONLParser
-            return JSONLParser(max_file_bytes=max_bytes, max_lines=max_lines, max_iocs=max_iocs).parse_file(path)
+            return JSONLParser(**limits).parse_file(path)
         raise ValueError(f"Unsupported log format: {log_format}")
 
     def _run_enrichment(
@@ -642,9 +728,12 @@ class ThreatLensEngine:
         # of one request per CVE.
         for enricher in enrichers:
             if hasattr(enricher, "prefetch"):
-                cve_values = [i.value for i in iocs if i.ioc_type == IOCType.CVE]
-                if cve_values:
-                    enricher.prefetch(cve_values)
+                cve_values = [i.value for i in iocs if i.ioc_type == IOCType.CVE and not self._cached(i, enrichers)]
+                try:
+                    if cve_values:
+                        enricher.prefetch(cve_values)
+                except Exception as exc:  # noqa: BLE001 - each CVE is still looked up on its own
+                    self.logger.warning("[%s] batch lookup failed: %s", enricher.name, type(exc).__name__)
 
         with Progress(
             SpinnerColumn(),
@@ -661,25 +750,20 @@ class ThreatLensEngine:
             for ioc in iocs:
                 progress.update(
                     task,
-                    description=f"[cyan]Enriching [bold]{ioc.ioc_type.value}[/]: {ioc.value[:40]}",
-                )
-                provider_scope = "v1:" + ",".join(
-                    sorted(e.name for e in enrichers if ioc.ioc_type in e.supports)
+                    description=f"[cyan]Enriching [bold]{ioc.ioc_type.value}[/]: {escape(ioc.value[:40])}",
                 )
                 local_only = getattr(self.args, "privacy_mode", "standard") == "local-only"
-                bypass_result_cache = self.args.no_cache or getattr(self.args, "watchlist_scan", False)
                 if local_only:
                     result = (
                         self.store.get_cached_any_scope(ioc, int(time.time()))
                         if not self.args.no_cache
                         else None
                     )
-                elif bypass_result_cache:
-                    result = None
                 else:
-                    result = self.store.get_cached(ioc, int(time.time()), provider_scope)
+                    result = self._cached(ioc, enrichers)
                 if result:
                     result.cached = True
+                    result.refresh(self.args.stale_after)
                     result.explanation.append("Returned from the local cache.")
                 else:
                     if local_only:
@@ -687,48 +771,59 @@ class ThreatLensEngine:
                         result.errors["privacy"] = "No unexpired local result; external lookups are disabled"
                         result.set_verdict()
                     else:
-                        external_ioc = sanitize_ioc_for_external(ioc)
-                        result = enrich_ioc(
-                            ioc,
-                            enrichers,
-                            external_ioc=external_ioc,
-                            allow_private=self.args.allow_private_iocs,
-                        )
-                    if not self.args.no_cache and not local_only and not getattr(self.args, "watchlist_scan", False) and self.args.cache_ttl:
+                        try:
+                            result = enrich_ioc(
+                                ioc,
+                                enrichers,
+                                external_ioc=sanitize_ioc_for_external(ioc),
+                                allow_private=self.args.allow_private_iocs,
+                                stale_after_days=self.args.stale_after,
+                            )
+                        except KeyboardInterrupt:
+                            self._interrupted = True  # keep what was already looked up
+                            break
+                    # An answer with a source missing is not reused, so the
+                    # next run asks again instead of repeating the gap.
+                    if not local_only and self.args.cache_ttl and not result.failed_sources:
                         self.store.cache_result(
                             result,
                             int(time.time()) + self.args.cache_ttl,
-                            provider_scope,
+                            self._provider_scope(ioc, enrichers),
                         )
                 results.append(result)
                 progress.advance(task)
 
         return results
 
-    def _save_reports(self, results: List[EnrichmentResult]):
-        fmt = self.args.format
-        out = self.args.output
-        saved = []
+    @staticmethod
+    def _provider_scope(ioc: IOC, enrichers: list) -> str:
+        # The prefix changes with the verdict rules, so results cached under
+        # older rules are looked up again instead of repeating a wrong verdict.
+        return "v3:" + ",".join(sorted(e.name for e in enrichers if ioc.ioc_type in e.supports))
 
-        try:
-            if fmt in ("excel", "all"):
-                path = ExcelReporter().generate(results, output_dir=out, secrets=self.config.secret_values())
-                saved.append(("Excel", path))
+    def _cached(self, ioc: IOC, enrichers: list) -> EnrichmentResult | None:
+        if self.args.no_cache or getattr(self.args, "watchlist_scan", False):
+            return None
+        return self.store.get_cached(ioc, int(time.time()), self._provider_scope(ioc, enrichers))
 
-            if fmt in ("json", "all"):
-                path = JSONReporter().generate(results, output_dir=out, secrets=self.config.secret_values())
-                saved.append(("JSON", path))
-
-            if fmt in ("csv", "all"):
-                path = CSVReporter().generate(results, output_dir=out, secrets=self.config.secret_values())
-                saved.append(("CSV", path))
-
-            console.print()
-            for fmt_name, path in saved:
-                console.print(f"[green]✓ {fmt_name} report saved:[/] [bold]{path}[/]")
-
-        except Exception as e:
-            self.logger.error("Failed to save report: %s", redact_secrets(e, *self.config.secret_values()))
+    def _save_reports(
+        self, results: List[EnrichmentResult], investigation_id: str, decision_cards: list
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """Write each requested format on its own; return the saved files and whether all worked."""
+        reporters = {"excel": ("Excel", ExcelReporter), "json": ("JSON", JSONReporter), "csv": ("CSV", CSVReporter)}
+        wanted = reporters if self.args.format == "all" else {self.args.format: reporters[self.args.format]}
+        saved, succeeded = [], True
+        for name, reporter in wanted.values():
+            try:
+                saved.append((name, reporter().generate(
+                    results, output_dir=self.args.output, secrets=self.config.secret_values(),
+                    investigation_id=investigation_id, decision_cards=decision_cards,
+                )))
+            except Exception as exc:  # noqa: BLE001 - one format failing must not stop the others
+                succeeded = False
+                reason = redact_secrets(exc, *self.config.secret_values())
+                console.print(Text(f"✗ {name} report could not be saved: {reason}", style="red"))
+        return saved, succeeded
 
     @staticmethod
     def _ioc_type_summary(iocs: List[IOC]) -> str:
