@@ -25,6 +25,7 @@ _MAX_PREFETCH_CVES = 1_000
 
 class EPSSEnricher(BaseEnricher):
     name = "epss"
+    requests_per_lookup = 0  # fetched in batches
     supports = [IOCType.CVE]
 
     BASE_URL = "https://api.first.org/data/v1/epss"

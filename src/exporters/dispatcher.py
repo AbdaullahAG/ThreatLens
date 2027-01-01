@@ -69,7 +69,7 @@ def build_exporters(config: Config, selected: Optional[list[str]] = None, verify
 def results_to_events(results: list[EnrichmentResult], investigation_id: str = "") -> list[dict]:
     # The full product list exists for local asset matching; it can hold
     # thousands of entries, so SIEM events keep only the capped display list.
-    local_only = {"affected_cpe_products", "affected_products_truncated"}
+    local_only = {"affected_cpe_products", "affected_products_truncated", "affected_versions"}
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [
         {

@@ -23,6 +23,7 @@ _PLUGIN_PLATFORMS = {
 _MAX_NODES = 200
 _MAX_CPE_MATCHES = 5_000
 _MAX_AFFECTED_PRODUCTS = 5_000
+_MAX_VERSION_RULES = 1_000  # per product
 
 
 class NVDEnricher(BaseEnricher):
@@ -89,6 +90,7 @@ class NVDEnricher(BaseEnricher):
             result.cvss_score = chosen["score"]
             result.cvss_version = chosen["version"]
             result.cvss_source = chosen["source"]
+            result.attack_vector = chosen["attack_vector"]
             result.severity = _score_to_severity(result.cvss_score)
             higher = [item for item in other_scores if item["score"] > result.cvss_score]
             if higher:
@@ -99,7 +101,8 @@ class NVDEnricher(BaseEnricher):
                 )
 
         # Affected products (CPE)
-        cpe_products, platforms, truncated = _affected_products(cve_item.get("configurations"))
+        cpe_products, versions, platforms, truncated = _affected_products(cve_item.get("configurations"))
+        result.affected_versions = versions
         result.affected_platforms = platforms
         result.affected_cpe_products = [f"{vendor}:{product}" for vendor, product in cpe_products]
         result.affected_products_truncated = truncated
@@ -152,12 +155,13 @@ def _select_cvss(metrics: object) -> tuple[dict | None, list[dict]]:
         entries = metrics.get(key)
         for raw_metric in entries[:50] if isinstance(entries, list) else []:
             metric = allowlisted_object(raw_metric, {"cvssData", "source"})
-            data = allowlisted_object(metric.get("cvssData"), {"baseScore"})
+            data = allowlisted_object(metric.get("cvssData"), {"baseScore", "attackVector", "accessVector"})
             score = api_float(data.get("baseScore"), maximum=10.0)
             if score is not None:
                 source = api_text(metric.get("source"), max_length=128) or "unknown source"
                 found.append((rank, source != _NIST, -score, {
                     "score": score, "version": version, "source": "NIST" if source == _NIST else source,
+                    "attack_vector": api_text(data.get("attackVector") or data.get("accessVector"), max_length=32),
                 }))
     found.sort(key=lambda item: item[:3])
     entries = [item[3] for item in found]
@@ -171,16 +175,37 @@ def _bounded(value: object, limit: int) -> tuple[list, bool]:
     return value[:limit], len(value) > limit
 
 
-def _affected_products(configurations: object) -> tuple[list[tuple[str, str]], list[str], bool]:
+def _version_rule(cpe_parts: list[str], cpe_match: dict) -> str:
+    """One affected version or range, as described in src/decision/versions.py."""
+    version, update = (re.sub(r"[\\\s]+", "", part).lower() for part in (cpe_parts + ["*", "*", "*"])[5:7])
+    if version not in {"*", "-"}:
+        return f"={version}" + (f" {update}" if update not in {"*", "-", ""} else "")
+    bounds = []
+    for operator, name in (
+        (">=", "versionStartIncluding"), (">", "versionStartExcluding"),
+        ("<", "versionEndExcluding"), ("<=", "versionEndIncluding"),
+    ):
+        if name in cpe_match:
+            bound = re.sub(r"\s+", "", api_text(cpe_match[name], max_length=64) or "").lower()
+            if not bound:
+                return "-"  # an unreadable limit must not widen the range
+            bounds.append(operator + bound)
+    return " ".join(bounds) or version
+
+
+def _affected_products(
+    configurations: object,
+) -> tuple[list[tuple[str, str]], dict[str, list[str]], list[str], bool]:
     """
     Collect every vulnerable (vendor, product) pair from NVD configurations,
-    and the applications of which they are plug-ins.
+    their affected versions, and the applications of which they are plug-ins.
 
     Entries marked ``"vulnerable": false`` are only the platform the affected
     product runs on (e.g. Windows for a browser CVE) and are skipped.
     """
     products: set[tuple[str, str]] = set()
     platforms: set[str] = set()
+    versions: dict[str, list[str]] = {}
     raw_configs, truncated = _bounded(configurations, _MAX_CONFIGURATIONS)
     for raw_config in raw_configs:
         raw_nodes, cut = _bounded(allowlisted_object(raw_config, {"nodes"}).get("nodes"), _MAX_NODES)
@@ -191,7 +216,10 @@ def _affected_products(configurations: object) -> tuple[list[tuple[str, str]], l
             )
             truncated |= cut
             for raw_match in raw_matches:
-                cpe_match = allowlisted_object(raw_match, {"criteria", "vulnerable"})
+                cpe_match = allowlisted_object(raw_match, {
+                    "criteria", "vulnerable", "versionStartIncluding", "versionStartExcluding",
+                    "versionEndIncluding", "versionEndExcluding",
+                })
                 if cpe_match.get("vulnerable") is False:
                     continue
                 cpe = api_text(cpe_match.get("criteria"), max_length=512) or ""
@@ -203,13 +231,19 @@ def _affected_products(configurations: object) -> tuple[list[tuple[str, str]], l
                     truncated = True  # an unreadable entry could be any product
                     continue
                 if len(products) >= _MAX_AFFECTED_PRODUCTS and (vendor, product) not in products:
-                    return sorted(products), sorted(platforms), True
+                    return sorted(products), versions, sorted(platforms), True
                 # Field 10 names the software that the product runs in.
                 platform = parts[10].replace("\\", "").lower() if len(parts) > 10 else ""
                 if platform in _PLUGIN_PLATFORMS:
                     platforms.add(platform)
                 products.add((vendor, product))
-    return sorted(products), sorted(platforms), truncated
+                rules = versions.setdefault(f"{vendor}:{product}", [])
+                rule = _version_rule(parts, cpe_match)
+                if len(rules) >= _MAX_VERSION_RULES:
+                    rule = "-"  # the list is incomplete, so it cannot clear a version
+                if rule not in rules:
+                    rules.append(rule)
+    return sorted(products), versions, sorted(platforms), truncated
 
 
 def _score_to_severity(score: float) -> str:

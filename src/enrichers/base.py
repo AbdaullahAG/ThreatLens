@@ -26,12 +26,15 @@ class BaseEnricher(ABC):
     name: str = "base"
     supports: list = []
     allowed_hosts: set[str] = set()
+    requests_per_lookup = 1
     # Answers that mean "too many requests", and how long to wait before each
     # retry when the provider does not say (Retry-After).
     rate_limit_statuses: frozenset[int] = frozenset({429})
     rate_limit_waits: tuple[int, ...] = (5, 15)
     # A published limit to respect up front, as (requests, seconds).
     rate_limit: Optional[tuple[int, float]] = None
+    # A limit that only some keys have. It is respected once the source reports it.
+    possible_rate_limit: Optional[tuple[int, float]] = None
 
     def __init__(
         self,
@@ -161,6 +164,7 @@ class BaseEnricher(ABC):
                 continue
             if response.status_code in self.rate_limit_statuses and limited < len(self.rate_limit_waits):
                 seconds = self._limit_wait(response, limited)
+                self.rate_limit = self.rate_limit or self.possible_rate_limit
                 limited += 1
                 response.close()
                 self.logger.warning("[%s] rate limited; waiting %ss", self.name, seconds)

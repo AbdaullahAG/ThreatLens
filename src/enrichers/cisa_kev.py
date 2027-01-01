@@ -26,6 +26,7 @@ FEED_NAME = "cisa_kev"
 
 class CISAKEVEnricher(BaseEnricher):
     name = "cisa_kev"
+    requests_per_lookup = 0  # one catalog for all CVEs
     supports = [IOCType.CVE]
 
     FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"

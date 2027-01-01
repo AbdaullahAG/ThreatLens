@@ -46,6 +46,7 @@ def _has_loaded(scan: dict) -> bool:
 
 class URLScanEnricher(BaseEnricher):
     name = "urlscan"
+    requests_per_lookup = 2
     supports = [IOCType.URL, IOCType.DOMAIN]
 
     SEARCH_URL = "https://urlscan.io/api/v1/search/"

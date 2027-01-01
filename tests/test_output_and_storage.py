@@ -316,3 +316,42 @@ class TestProgram:
         (tmp_path / "run.db").write_text("not a database, but long enough to be read as one" * 20, encoding="utf-8")
         done = _run(tmp_path, "-i", "8.8.8.8", *self.SCAN)
         assert done.returncode == 1 and b"cannot be" in done.stdout and b"Traceback" not in done.stderr
+
+
+def test_priority_and_next_steps_reach_every_report(tmp_path):
+    from src.decision.cve_decision import AssetContext
+    from src.reporters.excel_reporter import ExcelReporter
+    from src.reporters.other_reporters import CSVReporter, JSONReporter
+
+    result = EnrichmentResult(ioc=IOC("CVE-2021-44228", IOCType.CVE), cisa_kev=True)
+    asset = {"hostname": "db", "criticality": "critical", "internet_facing": False, "version": "1.0"}
+    cards = [decide(result, AssetContext(has_product_data=True, affected_assets=[asset]))]
+    step = cards[0].next_steps[0]
+    files = {
+        reporter: reporter().generate([result], output_dir=str(tmp_path), decision_cards=cards)
+        for reporter in (CSVReporter, ExcelReporter, JSONReporter)
+    }
+    with open(files[CSVReporter], encoding="utf-8-sig", newline="") as handle:
+        row = next(csv.DictReader(handle))
+    assert (row["decision_priority"], row["decision_next_steps"]) == ("Critical", step)
+    sheet = load_workbook(files[ExcelReporter])["🧭 Decisions"]
+    columns = {cell.value: sheet.cell(2, cell.column).value for cell in sheet[1]}
+    assert (columns["Priority"], columns["Next steps"]) == ("Critical", f"1. {step}")
+    with open(files[JSONReporter], encoding="utf-8") as handle:
+        decision = json.load(handle)["results"][0]["decision"]
+    assert (decision["priority"], decision["next_steps"]) == ("Critical", [step])
+
+
+def test_most_urgent_decision_is_listed_first(tmp_path):
+    import logging
+    from types import SimpleNamespace
+
+    from src.utils.config import Config
+    from src.engine import ThreatLensEngine
+
+    engine = ThreatLensEngine(Config(config_path=str(tmp_path / "none.env")), logging.getLogger("t"), SimpleNamespace(cache_path=str(tmp_path / "x.db")))
+    results = [
+        EnrichmentResult(ioc=IOC(f"CVE-2024-000{number}", IOCType.CVE), sources={"nvd": {}, "cisa_kev": {}}, **fields)
+        for number, fields in enumerate([{"cvss_score": 2.0}, {"cvss_score": 9.9}, {"cisa_kev": True}])
+    ]
+    assert [card.priority.value for card in engine._build_decision_cards(results)] == ["High", "Medium", "Low"]

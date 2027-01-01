@@ -117,8 +117,8 @@ class CSVReporter:
         "errors", "virustotal_last_scan", "urlscan_last_scan", "shodan_last_scan",
         "otx_last_pulse_update", "outdated_sources", "virustotal_engines", "virustotal_only",
         "confidence_score", "explanation", "cvss_version", "cvss_source", "cisa_kev", "cisa_kev_due_date",
-        "cisa_kev_ransomware_use", "epss_score", "epss_percentile", "decision", "decision_reasons",
-        "decision_assets", "failed_sources", "otx_pulses", "looked_up_at", "cached",
+        "cisa_kev_ransomware_use", "epss_score", "epss_percentile", "decision", "decision_priority",
+        "decision_next_steps", "decision_reasons", "decision_assets", "failed_sources", "otx_pulses", "looked_up_at", "cached",
     ]
 
     def generate(
@@ -196,6 +196,8 @@ class CSVReporter:
             "epss_score": r.epss_score,
             "epss_percentile": r.epss_percentile,
             "decision": card.get("decision"),
+            "decision_priority": card.get("priority"),
+            "decision_next_steps": " ".join(card.get("next_steps", [])),
             "decision_reasons": " ".join(card.get("reasons", [])),
             "decision_assets": card_assets_text(card),
             "failed_sources": "|".join(r.failed_sources),
@@ -206,8 +208,9 @@ class CSVReporter:
 
 
 def card_assets_text(card: dict) -> str:
-    """The assets behind a decision, as "web01 (confirmed); db01 (possible)"."""
+    """The assets behind a decision, as "web01 2.14.1 (confirmed); db01 (possible)"."""
     return "; ".join(
-        f"{asset.get('hostname') or asset.get('ip_address') or 'unnamed asset'} ({asset['match']})"
+        f"{asset.get('hostname') or asset.get('ip_address') or 'unnamed asset'}"
+        + (f" {asset['version']}" if asset.get("version") else "") + f" ({asset['match']})"
         for asset in card.get("assets", [])
     )

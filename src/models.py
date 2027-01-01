@@ -129,6 +129,7 @@ class EnrichmentResult:
     cve_description: Optional[str] = None
     cvss_score: Optional[float] = None
     cvss_version: Optional[str] = None
+    attack_vector: Optional[str] = None  # "NETWORK", "ADJACENT_NETWORK", "LOCAL" or "PHYSICAL"
     cvss_source: Optional[str] = None  # who assigned the score, e.g. "NIST"
     severity: Optional[str] = None
     published_date: Optional[str] = None
@@ -136,6 +137,8 @@ class EnrichmentResult:
     # Every affected product as "vendor:product", used for asset matching.
     affected_cpe_products: list[str] = field(default_factory=list)
     affected_products_truncated: bool = False
+    # Affected versions of each of them, as rules such as ">=7.0.0 <7.0.14".
+    affected_versions: dict[str, list[str]] = field(default_factory=dict)
     # Software that the affected products are plug-ins of, e.g. "wordpress".
     affected_platforms: list[str] = field(default_factory=list)
     references: list[str] = field(default_factory=list)

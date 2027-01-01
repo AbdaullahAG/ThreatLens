@@ -25,12 +25,10 @@ C_ORANGE     = "FFFF8C00"
 C_YELLOW     = "FFFFD700"
 C_GREEN      = "FF228B22"
 C_BLUE       = "FF1E90FF"
-C_DARK       = "FF1A1A2E"
 C_MID        = "FF16213E"
 C_LIGHT_GRAY = "FFF5F5F5"
 C_WHITE      = "FFFFFFFF"
 C_HEADER_BG  = "FF0F3460"
-C_HEADER_FG  = "FFFFFFFF"
 
 VERDICT_COLORS = {
     "Malicious": C_RED,
@@ -376,14 +374,18 @@ class ExcelReporter:
     def _build_decision_sheet(self, wb: Workbook, cards: list[dict]):
         ws = wb.create_sheet("🧭 Decisions")
         ws.sheet_view.showGridLines = False
-        self._write_header_row(ws, ["CVE ID", "Decision", "Exposure", "Assets", "Reasons"], [18, 16, 14, 50, 110])
+        self._write_header_row(ws, [
+            "CVE ID", "Decision", "Priority", "Next steps", "Exposure", "Assets", "Reasons",
+        ], [18, 16, 12, 80, 14, 50, 110])
         for row_idx, card in enumerate(cards, 2):
             row_vals = [
-                card["cve_id"], card["decision"], card["exposure"],
+                card["cve_id"], card["decision"], card["priority"],
+                "\n".join(f"{number}. {step}" for number, step in enumerate(card["next_steps"], 1)) or "—",
+                card["exposure"],
                 card_assets_text(card) or "—", "\n".join(card["reasons"]),
             ]
             self._write_data_row(ws, row_idx, row_vals, verdict=card["decision"], verdict_col=2)
-            ws.row_dimensions[row_idx].height = 15 * (len(card["reasons"]) + 1)
+            ws.row_dimensions[row_idx].height = 15 * (max(len(card["reasons"]), 2 * len(card["next_steps"])) + 1)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

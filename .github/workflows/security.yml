@@ -33,11 +33,12 @@ jobs:
           pip-audit -r requirements.lock --require-hashes --disable-pip
 
   compatibility:
-    # The oldest supported and a recent Python, installed from the lockfile.
-    runs-on: ubuntu-latest
+    # The oldest supported and a recent Python on Linux and Windows, from the lockfile.
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.9', '3.13']
     steps:
       - uses: actions/checkout@v4

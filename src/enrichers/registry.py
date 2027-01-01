@@ -75,6 +75,17 @@ def build_enrichers(
     return enrichers
 
 
+def ask_source(enricher, ioc: IOC, result: EnrichmentResult) -> None:
+    """Add one source's answer to ``result``, or the reason why there is none."""
+    try:
+        logger.debug(f"  → {enricher.name}")
+        enricher.enrich(ioc, result)
+    except Exception as e:
+        logger.error("Enricher %s failed: %s", enricher.name, redact_secrets(e, enricher.api_key))
+        result.errors[enricher.name] = "Provider response could not be processed safely"
+        result.failed_sources.append(enricher.name)
+
+
 def enrich_ioc(
     ioc: IOC,
     enrichers: list,
@@ -82,9 +93,11 @@ def enrich_ioc(
     *,
     allow_private: bool = False,
     stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+    postponed: Optional[object] = None,
 ) -> EnrichmentResult:
     """
-    Run all compatible enrichers against a single IOC.
+    Run all compatible enrichers against a single IOC, except ``postponed``,
+    which the caller asks later with ``ask_source``.
     Returns a fully populated EnrichmentResult.
     """
     try:
@@ -123,13 +136,8 @@ def enrich_ioc(
         return result
 
     for enricher in sorted(compatible, key=lambda item: item.name):
-        try:
-            logger.debug(f"  → {enricher.name}")
-            result = enricher.enrich(external_ioc or ioc, result)
-        except Exception as e:
-            logger.error("Enricher %s failed: %s", enricher.name, redact_secrets(e, enricher.api_key))
-            result.errors[enricher.name] = "Provider response could not be processed safely"
-            result.failed_sources.append(enricher.name)
+        if enricher is not postponed:
+            ask_source(enricher, external_ioc or ioc, result)
 
     # Derive final verdict after all enrichers have run
     result.set_verdict()

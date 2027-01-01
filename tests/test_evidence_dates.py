@@ -31,7 +31,7 @@ NOW = datetime.now(timezone.utc)
 
 
 def _ago(days):
-    return NOW - timedelta(days=days, minutes=5)
+    return NOW - timedelta(days=days)
 
 
 def _iso(days):
@@ -83,6 +83,10 @@ def test_implausible_dates_are_dropped(raw):
 def test_age_text(days, text):
     assert age_text(days) == text
     assert age_in_days(_iso(days)) == days
+
+
+def test_yesterday_evening_is_not_today():
+    assert age_in_days("2026-12-31T22:00:00Z", datetime(2027, 1, 1, 9, tzinfo=timezone.utc)) == 1
 
 
 # ── Collection ────────────────────────────────────────────────────────────────

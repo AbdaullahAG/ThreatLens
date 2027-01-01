@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from src import __version__
 from src.engine import ThreatLensEngine
+from src.lookup import DEFAULT_VT_MAX
 from src.models import DEFAULT_STALE_AFTER_DAYS
 from src.utils.logger import protect_secrets, setup_logger
 from src.utils.config import Config
@@ -294,6 +295,14 @@ Examples:
         help="Maximum external API requests per run (default: 250)",
     )
     misc_group.add_argument(
+        "--vt-max",
+        type=int,
+        metavar="N",
+        default=DEFAULT_VT_MAX,
+        help="With more IOCs than this, ask VirusTotal only about the N where its answer matters most; "
+             f"0 asks about all (default: {DEFAULT_VT_MAX}, about 10 minutes with a free key)",
+    )
+    misc_group.add_argument(
         "--cache-path",
         default=".threatlens/investigations.db",
         help="SQLite path for local cache and investigation history",
@@ -490,6 +499,8 @@ def main():
             max_iocs=args.max_iocs,
             max_requests=args.max_requests,
         )
+        if args.vt_max < 0:
+            raise ValueError("--vt-max must not be negative")
         if args.cache_ttl < 0:
             raise ValueError("cache_ttl must be zero or greater")
     except (OSError, ValueError) as exc:

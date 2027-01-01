@@ -55,6 +55,6 @@ def test_results_cached_under_older_verdict_rules_are_not_reused(run, monkeypatc
         seen.append(ioc.value)
         return registry.EnrichmentResult(ioc=ioc)
 
-    monkeypatch.setattr("src.engine.enrich_ioc", fake_enrich)
+    monkeypatch.setattr("src.lookup.enrich_ioc", fake_enrich)
     run("-c", "CVE-2021-44228", "--apis", "nvd")
     assert seen == ["CVE-2021-44228"]

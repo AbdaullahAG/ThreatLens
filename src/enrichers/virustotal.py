@@ -21,6 +21,7 @@ class VirusTotalEnricher(BaseEnricher):
     BASE_URL = "https://www.virustotal.com/api/v3"
     allowed_hosts = {"www.virustotal.com"}
     rate_limit_waits = (20, 45)  # the free limit is counted per minute
+    possible_rate_limit = (4, 60)  # free keys; paid ones allow more
 
     def is_available(self) -> bool:
         return bool(self.api_key)

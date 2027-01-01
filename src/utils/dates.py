@@ -41,11 +41,11 @@ def api_timestamp(value: Any) -> Optional[str]:
 
 
 def age_in_days(value: Any, now: Optional[datetime] = None) -> Optional[int]:
-    """Whole days since a timestamp, never negative."""
+    """Calendar days (UTC, as dates are shown) since a timestamp, never negative."""
     parsed = parse_timestamp(value)
     if parsed is None:
         return None
-    return max(0, ((now or datetime.now(timezone.utc)) - parsed).days)
+    return max(0, ((now or datetime.now(timezone.utc)).date() - parsed.date()).days)
 
 
 def age_text(days: int) -> str:

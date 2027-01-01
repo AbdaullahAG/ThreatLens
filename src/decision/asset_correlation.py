@@ -28,6 +28,12 @@ Names written differently are still recognized: joined or split words
 also be a CPE name (``cpe:2.3:a:apache:log4j:2.14.1``). An equal CPE name is a
 match; one that differs only in vendor, release or part has to be checked.
 
+A matched product is then compared by version (``src.decision.versions``) with
+the versions NVD lists. An asset whose version is not among them is ruled out.
+One without a comparable version has to be checked and is never called
+affected. Linux distributions fix packages without changing the upstream
+version, so an old package version on such an asset has to be checked too.
+
 An asset also counts as **related** when its text implies the affected product
 without naming it: a Linux distribution ships OpenSSH, Exchange runs on
 Windows, and "FortiGate" runs FortiOS. A release rules an asset out only when
@@ -43,8 +49,8 @@ lists for many vendors, every asset without a ``components`` value counts as
 
 Limits
 ------
-* Versions are not compared: the inventory has no version field, so a match
-  means "runs the affected product", not "runs an affected version".
+* Versions are only as good as the inventory and NVD. Backported fixes,
+  hotfixes and mitigations are not visible in a version number.
 * An asset that runs more software than its ``product`` and ``components``
   fields list can still be exposed. The list of commonly bundled components
   is not exhaustive.
@@ -57,15 +63,16 @@ Limits
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Iterable, Optional
 from urllib.parse import unquote
 
 from src.decision.cve_decision import AssetContext
+from src.decision.versions import (
+    check_version, describe_rules, stated_version, version_letters, without_notation, without_versions,
+)
 from src.models import AFFECTED_PRODUCTS_DISPLAY_LIMIT, EnrichmentResult
-
-_CRITICALITY_RANK = {"critical": 3, "high": 2, "medium": 1, "low": 0}
 
 # Words that say nothing about which product an asset runs.
 _GENERIC_TOKENS = {
@@ -121,6 +128,15 @@ _ROLE_WORDS = {
     "production", "proxy", "router", "san", "site", "staging", "storage", "switch", "test", "unix", "virtual",
     "vm", "vpn", "web", "website", "wifi", "wireless", "workstation",
 }
+# Product names that are everyday words: without the vendor they prove nothing.
+_PLAIN_WORDS = {
+    "access", "air", "analytics", "backup", "bridge", "cloud", "commerce", "connect", "console", "control",
+    "designer", "director", "flow", "framework", "gateway", "horizon", "insight", "manager", "messenger",
+    "mobile", "monitor", "orchestrator", "portal", "reader", "reporting", "runtime", "scanner", "security",
+    "spark", "studio", "workspace", "workstation",
+}
+# Words around a version number that do not name another product.
+_VERSION_WORDS = {"build", "cu", "firmware", "fw", "patch", "r2", "release", "rev", "sp", "update", "v", "ver", "x64", "x86"}
 # Jenkins plugins are named after the product they connect to ("jenkins:git").
 _PLUGIN_VENDORS = {"jenkins"}
 
@@ -142,6 +158,11 @@ _LINUX_BASE = frozenset("""
     bash bind busybox coreutils cups curl dbus dnsmasq git glibc gnupg gnutls grub2 krb5 libarchive libcurl
     libexpat liblzma libssh libtiff libwebp libxml2 linuxkernel ncurses networkmanager openldap openssh openssl
     pam perl polkit python rsync rsyslog samba shadow sqlite sudo systemd tar utillinux vim wget xz zlib
+""".split())
+# Software that distributions package, and fix without changing its version.
+_LINUX_PACKAGES = _LINUX_BASE | frozenset("""
+    bind9 containerd docker dovecot exim haproxy httpserver mariadb memcached mysql mysqlserver nginx nodejs
+    php postfix postgresql proftpd redis ruby runc squid tomcat vsftpd
 """.split())
 _LINUX_ONLY = frozenset({"bash", "glibc", "linuxkernel", "polkit", "sudo", "systemd"})
 _WINDOWS_BASE = frozenset("""
@@ -240,6 +261,17 @@ class _Affected:
         family = _tokenize("".join(_words(product)[:1]))
         family -= _GENERIC_TOKENS | _COMMON_FIRST_WORDS | _numbers(family)
         return cls(_tokenize(vendor), "".join(_words(vendor)), _tokenize(product), "".join(_words(product)), family)
+
+    @property
+    def name(self) -> tuple[str, str]:
+        return self.vendor_joined, self.product_joined
+
+    def explains(self, text: str) -> frozenset[str]:
+        """The words of a text that belong to this vendor and product, however they are split."""
+        joined = _joined_words(text)
+        return self.vendor | self.product | set(self.name) | joined.get(self.vendor_joined, frozenset()) | joined.get(
+            self.product_joined, frozenset()
+        )
 
 
 def _spell_out(text: str) -> str:
@@ -346,7 +378,8 @@ def _compare(affected: _Affected, asset: frozenset[str], joined: dict[str, froze
         # A generic name on its own ("server") must be backed by the vendor.
         distinctive = bool(product - _GENERIC_TOKENS - _numbers(product))
         if vendor_named or (distinctive and not unexplained):
-            return _MATCHED if vendor_named or affected.vendor_joined not in _PLUGIN_VENDORS else _POSSIBLE
+            ambiguous = affected.vendor_joined in _PLUGIN_VENDORS or product <= _PLAIN_WORDS | _GENERIC_TOKENS
+            return _POSSIBLE if ambiguous and not vendor_named else _MATCHED
         if sum(map(len, product)) <= 3:
             # Too short to stand out next to other words ("iOS" / "Cisco IOS").
             return _RELATED
@@ -384,67 +417,117 @@ def _is_placeholder(text: str) -> bool:
     return " ".join(_words(text)) in _PLACEHOLDERS
 
 
+@dataclass(frozen=True)
+class _Match:
+    """How one inventory text relates to a CVE's affected products."""
+    level: Optional[int]  # None when the text names no product
+    affected: Optional[bool] = None  # by version, for a matched product
+    version: str = ""
+    listed: str = ""  # the versions NVD lists
+    linux_package: bool = False
+
+    def rank(self) -> tuple[int, int]:
+        """The strongest finding wins; an affected version before an unclear one."""
+        return -1 if self.level is None else self.level, {True: 2, None: 1, False: 0}[self.affected]
+
+
 class _ProductMatcher:
     """Compares inventory product texts with one CVE's affected products."""
 
-    def __init__(self, pairs: Iterable[_Affected], common_name: Optional[_Affected] = None):
+    def __init__(
+        self, pairs: Iterable[_Affected], common_name: Optional[_Affected] = None,
+        versions: Optional[dict[tuple[str, str], list[str]]] = None,
+    ):
         self._common_name = common_name
-        self._exact: set[tuple[str, str]] = set()
+        self._versions = versions or {}
+        self._exact: dict[tuple[str, str], _Affected] = {}
         # Only pairs sharing a word (or a one-word spelling) with an asset can
         # match it, so look candidates up instead of scanning.
         self._by_word: dict[str, set[_Affected]] = {}
         self._vendors: set[str] = set()
         for pair in pairs:
-            self._exact.add((pair.vendor_joined, pair.product_joined))
+            self._exact[pair.name] = pair
             self._vendors.add(pair.vendor_joined)
             for word in pair.vendor | pair.product | {pair.vendor_joined, pair.product_joined}:
                 self._by_word.setdefault(word, set()).add(pair)
         self._spellings: Optional[dict[str, str]] = None
-        self._levels: dict[str, Optional[int]] = {}
+        self._matches: dict[str, _Match] = {}
 
-    def level(self, text: str) -> Optional[int]:
-        """Return the best match level, or None if the text names no product."""
-        if text not in self._levels:
-            levels = [self._cpe_level(*_cpe_name(match)) for match in _CPE_RE.finditer(text)]
+    def match(self, text: str) -> _Match:
+        """Return the strongest match of a text that may list several products."""
+        if text not in self._matches:
             rest = _CPE_RE.sub(" ", text)
-            # One inventory cell may list several products.
-            parts = {rest, *re.split(r"[;,|]", rest)}
-            levels += [level for level in map(self._part_level, parts) if level is not None]
-            self._levels[text] = max(levels, default=None)
-        return self._levels[text]
+            matches = [self._match_cpe(*_cpe_name(found)) for found in _CPE_RE.finditer(text)]
+            matches += map(self._match_part, re.split(r"[;,|]", rest))
+            best = max(matches, key=_Match.rank)
+            if re.search(r"[;,|]", rest) and not any(match.affected is False for match in matches):
+                # A name may itself contain a comma. Which version in the
+                # whole text belongs to it is then not clear.
+                whole = self._match_part(rest, with_version=False)
+                best = whole if whole.rank()[0] > best.rank()[0] else best
+            self._matches[text] = best
+        return self._matches[text]
 
-    def _cpe_level(self, vendor: str, product: str, version: str) -> int:
+    def _match_cpe(self, vendor: str, product: str, version: str) -> _Match:
         """Compare a CPE name. Its vendor may have changed since it was written."""
-        if ("".join(_words(vendor)), "".join(_words(product))) in self._exact:
-            return _MATCHED
-        level = self._best(f"{vendor} {product} {version if _RELEASE_RE.fullmatch(version) else ''}")
+        pair = self._exact.get(("".join(_words(vendor)), "".join(_words(product))))
+        if pair:
+            return self._with_version(version, {pair})
+        level, _pairs = self._best(f"{vendor} {product} {version if _RELEASE_RE.fullmatch(version) else ''}")
         if level in (_MATCHED, _POSSIBLE):
-            return _POSSIBLE
-        return _RELATED if _implies(product, self._exact) else level if level == _OTHER_RELEASE else _NO_MATCH
+            return _Match(_POSSIBLE)
+        if _implies(product, self._exact):
+            return _Match(_RELATED)
+        return _Match(level if level == _OTHER_RELEASE else _NO_MATCH)
 
-    def _part_level(self, text: str) -> Optional[int]:
+    def _match_part(self, text: str, with_version: bool = True) -> _Match:
+        """Compare the name of one product."""
         text = _spell_out(text)
         tokens = _tokenize(text)
         if _is_placeholder(text) or not tokens - _GENERIC_TOKENS - _numbers(tokens) - _ROLE_WORDS:
-            return None
-        level = self._best(text)
+            return _Match(None)
+        level, pairs = self._best(text)
+        if level == _MATCHED:
+            return self._with_version(text, pairs) if with_version else _Match(level)
         if level != _NO_MATCH:
-            return level
+            return _Match(level)
         corrected = " ".join(map(self._correct, _words(text)))
         if corrected != " ".join(_words(text)):
-            level = min(self._best(corrected), _POSSIBLE)
+            level = min(self._best(corrected)[0], _POSSIBLE)
         if level == _NO_MATCH and (
             self._names_vendor(text) or self._uses_common_name(text) or _implies(text, self._exact)
         ):
-            return _RELATED
-        return level
+            return _Match(_RELATED)
+        return _Match(level)
 
-    def _best(self, text: str) -> int:
-        tokens, joined = _tokenize(text), _joined_words(text)
+    def _with_version(self, text: str, pairs: set[_Affected]) -> _Match:
+        """Compare the version in the text with those NVD lists for the matched products."""
+        answers = []
+        for pair in pairs:
+            named = pair.explains(text)
+            other_words = _tokenize(without_versions(without_notation(text))) - named - _GENERIC_TOKENS - _ROLE_WORDS - _VERSION_WORDS
+            # With another product in the text, the version may be that one's.
+            comparable = "" if other_words else text
+            rules = self._versions.get(pair.name, [])
+            affected, version = check_version(comparable, " ".join(sorted(pair.product)), rules, named)
+            version = version or stated_version(text, named)
+            answers.append(_Match(
+                _OTHER_RELEASE if affected is False else _MATCHED, affected, version,
+                describe_rules(rules, version.partition(" ")[0]), pair.product_joined in _LINUX_PACKAGES,
+            ))
+        return max(answers, key=_Match.rank)
+
+    def _best(self, text: str) -> tuple[int, set[_Affected]]:
+        """Return the best match level and the affected products that reach it."""
+        text = without_notation(text)
+        # The letters in "1.1.1k" and "8.9p1" are not words of a name.
+        tokens, joined = _tokenize(text) - version_letters(text), _joined_words(text)
         candidates: set[_Affected] = set()
         for word in tokens | joined.keys():
             candidates |= self._by_word.get(word, set())
-        return max((_compare(pair, tokens, joined) for pair in candidates), default=_NO_MATCH)
+        levels = {pair: _compare(pair, tokens, joined) for pair in candidates}
+        best = max(levels.values(), default=_NO_MATCH)
+        return best, {pair for pair, level in levels.items() if level == best}
 
     def _correct(self, word: str) -> str:
         """Replace a package name, or a word one typo away from a word of this CVE."""
@@ -526,16 +609,6 @@ def _affected_pairs(result: EnrichmentResult) -> tuple[set[_Affected], bool]:
     return pairs, len(result.affected_products or []) < AFFECTED_PRODUCTS_DISPLAY_LIMIT
 
 
-def _exposure(assets: list[dict]) -> tuple[bool, Optional[str]]:
-    """Return (any internet-facing, highest criticality) for a group of assets."""
-    highest = max(
-        (str(asset.get("criticality") or "unknown").lower() for asset in assets),
-        key=lambda criticality: _CRITICALITY_RANK.get(criticality, -1),
-        default=None,
-    )
-    return any(bool(asset.get("internet_facing")) for asset in assets), highest
-
-
 def _names_only_windows(asset: dict) -> bool:
     """Whether the asset says it runs Windows, which rules out Linux system software."""
     implied = _implied_products(str(asset.get("product") or ""))
@@ -550,49 +623,49 @@ def correlate(result: EnrichmentResult, assets: Iterable[dict], unread_rows: int
     """
     asset_list = list(assets)
     pairs, complete = _affected_pairs(result)
-    if not pairs or not asset_list:
-        return AssetContext(has_product_data=False, inventory_unchecked=bool(asset_list))
+    context = AssetContext(
+        has_product_data=bool(pairs and asset_list), inventory_unchecked=bool(asset_list and not pairs),
+        product_list_complete=complete, unread_rows=unread_rows,
+    )
+    if not context.has_product_data:
+        return context
 
-    matched_assets: list[dict] = []
-    possible_assets: list[dict] = []
-    related_assets: list[dict] = []
-    unidentified = 0
-    components_unknown = 0
-    bundled = _is_bundled_component(pairs)
+    context.bundled_component = _is_bundled_component(pairs)
     linux_only = {pair.product_joined for pair in pairs} <= _LINUX_ONLY
     platforms = [frozenset(_words(name)) for name in result.affected_platforms]
-    matcher = _ProductMatcher(pairs, _common_name(result))
+    versions = {
+        _Affected.parse(*name.split(":", 1)).name: rules for name, rules in result.affected_versions.items()
+    }
+    matcher = _ProductMatcher(pairs, _common_name(result), versions)
+    groups = {
+        _MATCHED: context.unverified_assets, _POSSIBLE: context.possible_assets, _RELATED: context.related_assets,
+    }
     for asset in asset_list:
-        level = matcher.level(asset.get("product") or "")
-        component_level = matcher.level(asset.get("components") or "")
-        named = set(_words(f"{asset.get('product') or ''} {asset.get('components') or ''}"))
-        if level != _MATCHED and any(platform <= named for platform in platforms):
-            level = max(level or _NO_MATCH, _RELATED)  # it may have the affected plug-in installed
-        if component_level is not None and component_level >= _RELATED:
-            level = max(level or _NO_MATCH, component_level)
-        if level != _MATCHED and not _lists_components(asset) and not (linux_only and _names_only_windows(asset)):
-            components_unknown += 1
-        if level is None:
-            unidentified += 1
-        elif level == _MATCHED:
-            matched_assets.append(asset)
-        elif level == _POSSIBLE:
-            possible_assets.append(asset)
-        elif level == _RELATED:
-            related_assets.append(asset)
+        match = _match_asset(asset, matcher, platforms)
+        if match.level != _MATCHED and not _lists_components(asset) and not (linux_only and _names_only_windows(asset)):
+            context.components_unknown += 1
+        if match.level is None:
+            context.unidentified_assets += 1
+            continue
+        group = (
+            context.ruled_out_assets if match.affected is False
+            else context.affected_assets if match.affected else groups.get(match.level)
+        )
+        if group is not None:
+            group.append({**asset, "version": match.version or None, "affected_versions": match.listed or None})
+    return context
 
-    any_internet_facing, highest_criticality = _exposure(matched_assets)
-    return AssetContext(
-        has_product_data=True,
-        matched=bool(matched_assets),
-        matched_assets=matched_assets,
-        any_internet_facing=any_internet_facing,
-        highest_criticality=highest_criticality,
-        possible_assets=possible_assets,
-        related_assets=related_assets,
-        bundled_component=bundled,
-        components_unknown=components_unknown,
-        unidentified_assets=unidentified,
-        unread_rows=unread_rows,
-        product_list_complete=complete,
-    )
+
+def _match_asset(asset: dict, matcher: _ProductMatcher, platforms: list[frozenset[str]]) -> _Match:
+    """Compare everything an asset runs, and keep the strongest finding."""
+    product, components = (str(asset.get(name) or "") for name in ("product", "components"))
+    match = matcher.match(product)
+    component = matcher.match(components)
+    if component.level is not None and (component.level >= _RELATED or match.level == _NO_MATCH):
+        match = max(match, component, key=_Match.rank)
+    if match.affected and match.linux_package and _LINUX_BASE in _implied_products(product):
+        match = replace(match, affected=None, listed=f"{match.listed}, but its distribution may have fixed it")
+    named = set(_words(f"{product} {components}"))
+    if match.rank()[0] < _RELATED and any(platform <= named for platform in platforms):
+        return _Match(_RELATED)  # it may have the affected plug-in installed
+    return match

@@ -2,7 +2,7 @@
 
 All notable changes to ThreatLens are documented here.
 
-## [2.4.0] — Unreleased
+## [2.4.0] — 2027-01-01
 
 ### Security
 - **`-v` no longer prints API keys.** HTTP libraries logged full request addresses, and Shodan's contains the key. If you shared `-v` output from an earlier version, replace that key. Configured keys are also removed from every log line and traceback.
@@ -11,6 +11,7 @@ All notable changes to ThreatLens are documented here.
 - The local database is readable only by its owner, and Microsoft Sentinel certificates are verified even with `--export-insecure-tls`.
 
 ### Fixed
+- **"Isolate" was advised on a product name alone**, for example for SQL Server 2019 because of a CVE that affects 2012 to 2016. It now needs an internet-facing asset whose version is known to be affected, and a vulnerability that can be attacked over the network. Otherwise the card says "Patch" and names the hosts whose version has to be checked.
 - **Failed lookups are no longer cached** and repeated for an hour. The result names each source that did not answer and why.
 - **Results are saved before they are displayed**, each report format on its own, and Ctrl+C keeps what was already looked up. Reports never overwrite each other; two scans in the same second did.
 - **The exit status is 1 when something requested was not done**: a failed import, report or export, or no answer from any source. A failed `--import-assets` stops the run instead of deciding from the previous inventory.
@@ -53,7 +54,10 @@ All notable changes to ThreatLens are documented here.
 - `--version`, the banner, reports, evidence packs and the User-Agent all use one version constant.
 
 ### Changed
-- All selected sources are always asked. Previously a high AbuseIPDB score skipped the rest.
+- A CVE of elevated severity (CVSS 7 or EPSS 10%) is now "Patch" instead of "Monitor" when a business-critical asset runs an affected version, internet-facing or not.
+- All selected sources are asked. Previously a high AbuseIPDB score skipped the rest.
+- With more than 40 IOCs, VirusTotal is asked last and only about those where its answer matters most, instead of about the first ones until its limit is reached. `--vt-max` changes the number, and `0` asks about all.
+- Product names that are everyday words, such as "Commerce", need the vendor's name to count as a match.
 - The confidence score counts only sources that support the verdict, and is 0 for `Unknown`.
 - Internal names (`.local`, `.lan`, `.corp`, ...) are not sent to providers unless `--allow-private-iocs` is given.
 - Options that were silently ignored in a combination are refused, `--config` must name an existing file, and `--import-assets` works without IOCs.
@@ -62,11 +66,14 @@ All notable changes to ThreatLens are documented here.
 - **An IP, domain or URL needs detections from at least 3 VirusTotal engines to be `Malicious`.** One or two engines, often a false positive, give `Suspicious` unless AbuseIPDB (score 75 or higher) or URLScan.io confirms it. A file is `Malicious` at 10 engines, or half of them; fewer give `Suspicious`.
 - OTX pulses count as one `Suspicious` signal instead of `Malicious`. Anyone can publish a pulse, and legitimate infrastructure appears in many. **IPs, domains and URLs whose only finding is an OTX pulse move from `Malicious` to `Suspicious`**, and watchlist scans may report that change, or another verdict change from these rules, once.
 - Results cached by earlier versions are looked up again once, so an old verdict is not repeated. `--privacy-mode local-only` still uses them.
-- Decision cards in evidence packs have a new `exposure` field: `confirmed`, `possible`, `unknown` or `none`. The NVD `affected_count` is now the full count.
+- Decision cards in evidence packs have a new `exposure` field: `confirmed` (an affected version), `possible`, `unknown` or `none`. The NVD `affected_count` is now the full count.
 - The current release and future distributions are licensed under Apache-2.0.
 - Investigation history indexing uses parameterized SQLite queries and a bounded 500-observation search/export limit. History deletion cascades to the search index without deleting enrichment cache, watchlist, or asset inventory data.
 
 ### Added
+- **Priority and next steps on CVE decision cards**, on screen and in the Excel, CSV, JSON and evidence pack output. The most urgent card comes first, and the steps name the hosts to isolate, patch first, limit access to, or check.
+- **Version comparison** of the asset inventory with the affected versions NVD lists, including patch letters, build numbers, SQL Server's internal versions and service packs. Anything ambiguous is left to check.
+- A warning before the scan when `--max-requests` is too low for it.
 - CISA KEV, EPSS, confidence, the reason for the verdict, and decision cards with their assets in the terminal, Excel, CSV and JSON.
 - Inventory column `os`, compared together with `product`.
 - SIEM events carry `@timestamp` and `investigation_id`.

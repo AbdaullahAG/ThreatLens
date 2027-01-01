@@ -6,7 +6,7 @@
 [![Awesome](https://awesome.re/badge.svg)](https://github.com/jivoi/awesome-osint)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-612%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-711%20passed-brightgreen.svg)](tests/)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF.svg)](.github/workflows/security.yml)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#-contributing)
 [![Maintained](https://img.shields.io/badge/maintained-yes-success.svg)](#)
@@ -72,7 +72,7 @@ Built for SOC analysts, incident responders, threat hunters, and anyone who want
 | 🎯 **IOC Types** | IP, Domain, URL, File Hash (MD5 / SHA1 / SHA256), CVE |
 | 🔌 **Integrated APIs** | AbuseIPDB, VirusTotal, AlienVault OTX, Shodan, URLScan.io, NVD, **CISA KEV**, **EPSS** |
 | 📄 **Log Parsing** | Auto-extract IOCs from plain text/log files, plus native support for **Zeek**, **Suricata `eve.json`**, **Sysmon (JSON)**, and generic **JSONL** |
-| 🧭 **CVE Decision Cards** | Deterministic, explainable **Patch / Isolate / Monitor / Not affected** recommendation per CVE, or **Undetermined** when a source did not answer, driven by CISA KEV, EPSS, CVSS, and correlated asset exposure |
+| 🧭 **CVE Decision Cards** | Deterministic, explainable **Patch / Isolate / Monitor / Not affected** recommendation per CVE, or **Undetermined** when a source did not answer, driven by CISA KEV, EPSS, CVSS, and the affected versions in your asset inventory |
 | 🗂️ **Asset Inventory** | Import a CSV of hosts/IPs with criticality and internet-facing status; correlated against CVE results |
 | 📤 **SIEM Export** | Opt-in export to **Splunk HEC**, **Elastic `_bulk`**, and **Microsoft Sentinel** (modern Logs Ingestion API) |
 | 🧾 **Evidence Packs** | ZIP export of an investigation with a SHA-256 manifest for basic chain-of-custody |
@@ -87,7 +87,7 @@ Built for SOC analysts, incident responders, threat hunters, and anyone who want
 | 🔒 **Lockfile** | `requirements.lock` with SHA-256 hashes for reproducible installs |
 | 💻 **CLI Experience** | Rich progress bars, colored tables, and a clean verdict summary |
 | 🧩 **Architecture** | Modular enrichers/parsers/exporters, typed models, strict separation of concerns |
-| ✅ **Tested** | 612 unit & integration tests with `pytest`; CI via GitHub Actions |
+| ✅ **Tested** | 711 unit & integration tests with `pytest`; CI via GitHub Actions |
 | ⚡ **Resilient** | One failing API or SIEM destination never blocks the others — errors are isolated and logged |
 
 ---
@@ -259,7 +259,8 @@ python main.py -i 45.33.32.156 --evidence-pack
 | `--history-export PATH` | Export matching history as redacted JSON to a new file |
 | `--history-delete ID` | Delete one investigation and its history index by UUID |
 | `--history-prune-days DAYS` | Explicitly delete investigations older than the requested age (1-36500 days) |
-| `--max-requests` | Cap on external API calls per run (default: 250) |
+| `--max-requests` | Cap on external API calls per run (default: 250); a warning says beforehand when it is too low |
+| `--vt-max N` | With more IOCs than this, ask VirusTotal only about the N where its answer matters most; `0` asks about all (default: 40, about 10 minutes with a free key) |
 | `--max-iocs` | Maximum unique IOCs per run (default: 1000) |
 | `--allow-private-iocs` | Allow private/loopback IPs and internal names such as `host.local`, also from `--file` (disabled by default; they are sent to the providers) |
 | `--delay` | Delay between API calls, for rate-limit tuning (default: 0.5 seconds) |
@@ -281,7 +282,10 @@ ThreatLens can go beyond IOC lookups into lightweight CVE triage and log ingesti
 
 - **CISA KEV + EPSS** enrich every CVE result alongside NVD's CVSS score. The KEV catalog (~1,600+ entries) is downloaded once and cached locally for 24h instead of being re-fetched per CVE; EPSS scores are batch-fetched for all CVEs in a run.
 - **CVE Decision Cards** (`--decision-cards`) turn that data into one of **Patch / Isolate / Monitor / Not affected**, using an explicit, auditable rule table (not a black-box score) — every card includes the reasons behind it. A CISA KEV listing is a hard floor: it is never downgraded to "Monitor". An EPSS probability of 50% or more gives "Patch". When CISA KEV or NVD did not answer, the card says **Undetermined** instead of advising to wait.
-- **Asset Inventory** (`--import-assets assets.csv`) lets the decision logic factor in whether an affected product is actually running anywhere, and whether that asset is internet-facing and business-critical. Required CSV columns: a hostname/ip column plus `criticality` (`critical`/`high`/`medium`/`low`); optional: `internet_facing`, `owner`, `product`, `os`, `components`. Comma, semicolon and tab separators, UTF-8 and UTF-16 are read; other columns are ignored and named. A missing criticality or exposure is kept as unknown. Rows that cannot be imported are listed with the reason, and rule out "Not affected" until they are fixed. Matching is a best-effort heuristic (see the code docstrings for its documented limits) — treat "Not affected" as "no match found," not an absolute guarantee. It is returned only when every asset has product data and none of it resembles an affected product or shares its vendor or product family; otherwise the card says what is missing or which hosts to verify. Separate several products in one cell with `;`. Versions are not compared; a card that finds the product says so.
+- **Priority and next steps**: every card has a priority (Critical, High, Medium, Low), and the most urgent card comes first. Numbered steps name the hosts to act on, in order. A business-critical server that is not internet-facing is not isolated: it gets "Patch" with Critical priority when the CVE is severe or exploited, and a way to limit access to it until then. Both are in every report.
+- **Isolate needs facts**: it interrupts a service, so it is only advised for an internet-facing asset whose version is known to be affected, when the vulnerability can be attacked over the network, and is either in CISA KEV or is severe on a business-critical asset. If the product matches but the version is missing or unclear, the card says "Patch" and names the hosts to check first.
+- **Version comparison**: versions in the inventory (`log4j-core 2.14.1`, `SQL Server 15.0`, `FortiOS 7.2.5`) are compared with the ranges NVD lists. A version outside them rules the asset out. Unclear cases (`Tomcat 9` when only some 9.x are affected, or an OpenSSH version on Ubuntu, whose fixes do not change the version) are left for you to check. Service packs are compared. A cumulative update (`CU17`) is left to check, and hotfixes and mitigations are not visible in a version number.
+- **Asset Inventory** (`--import-assets assets.csv`) lets the decision logic factor in whether an affected product is actually running anywhere, and whether that asset is internet-facing and business-critical. Required CSV columns: a hostname/ip column plus `criticality` (`critical`/`high`/`medium`/`low`); optional: `internet_facing`, `owner`, `product`, `os`, `components`. Comma, semicolon and tab separators, UTF-8 and UTF-16 are read; other columns are ignored and named. A missing criticality or exposure is kept as unknown. Rows that cannot be imported are listed with the reason, and rule out "Not affected" until they are fixed. Matching is a best-effort heuristic (see the code docstrings for its documented limits) — treat "Not affected" as "no match found," not an absolute guarantee. It is returned only when every asset has product data and none of it resembles an affected product or shares its vendor or product family; otherwise the card says what is missing or which hosts to verify. Separate several products in one cell with `;`. Add the version to get a definite answer.
 - **Bundled components**: an application's name does not reveal the libraries inside it. List them in the `components` column (or write `none`). Until then, a CVE in commonly bundled software such as Log4j or OpenSSL is reported as "not checked" for that asset, never as "Not affected". For exact matching, use CPE names in either column.
 
   ```csv
@@ -292,7 +296,8 @@ ThreatLens can go beyond IOC lookups into lightweight CVE triage and log ingesti
 
 - **`Clean` needs evidence**: a verdict is `Clean` only when AbuseIPDB or VirusTotal answered without findings. Silence from OTX, URLScan.io or Shodan gives `Unknown`.
 - **`Malicious` needs more than one or two engines**: an IP, domain or URL is `Malicious` with at least 3 VirusTotal detections, an AbuseIPDB score of 75 or higher, or a malicious URLScan.io verdict. One or two detections give `Suspicious`. A file is `Malicious` when at least 10 engines, or half of them, detect it.
-- **Every source is always asked**: a bad answer from one does not skip the others, so nothing that contradicts or confirms it is missed. A source that fails is named with the reason (rate limited, key rejected, timed out), and an answer with a missing source is not cached.
+- **Every source is asked**: a bad answer from one does not skip the others, so nothing that contradicts or confirms it is missed. A source that fails is named with the reason (rate limited, key rejected, timed out), and an answer with a missing source is not cached.
+- **Large logs**: a free VirusTotal key allows 4 lookups per minute and 500 per day. With more than 40 IOCs (`--vt-max`), the other sources are asked about all of them first, then VirusTotal about the doubtful ones and those no other source can clear. The rest are marked as not asked.
 - **CVSS**: NIST's own score is used when there is one, otherwise the highest that NVD publishes. When someone else rates the CVE higher, the result says so.
 - **Confidence** counts only the sources that support the verdict; each one with outdated evidence lowers it. An `Unknown` verdict has a confidence of 0.
 - **Evidence dates**: a fresh lookup can return an old scan. The *Evidence Dates* table shows when each source last scanned the indicator or received a report about it. Evidence older than 90 days (`--stale-after DAYS`) is marked ⚠ and lowers the confidence score; the verdict stays, with a warning when nothing newer supports it. Detections of a file do not expire. VirusTotal's date is that of its last scan: a single engine's entry can be older.
@@ -368,7 +373,10 @@ threatlens/
 │   └── keys.env                 # Your API keys (copy of the template, never committed)
 ├── output/                      # Generated reports land here
 ├── src/
-│   ├── engine.py                # Main orchestrator (collect → enrich → decide → report → export)
+│   ├── engine.py                # Main orchestrator (collect → look up → decide → report → export)
+│   ├── collection.py            # IOCs from arguments, log files or the watchlist
+│   ├── lookup.py                # Asks the sources within their limits, and caches the answers
+│   ├── history_commands.py      # Search, timeline, export and deletion of saved investigations
 │   ├── models.py                # IOC, EnrichmentResult & AssetRecord dataclasses
 │   ├── storage.py               # SQLite cache, feed cache, investigation & asset history
 │   ├── parsers/
@@ -391,7 +399,8 @@ threatlens/
 │   │   └── epss.py              # FIRST.org EPSS (CVE — batch-fetched, no key required)
 │   ├── decision/
 │   │   ├── cve_decision.py      # Deterministic Patch/Isolate/Monitor/Not-affected logic
-│   │   └── asset_correlation.py # CVE ↔ asset-inventory matching heuristic
+│   │   ├── asset_correlation.py # CVE ↔ asset-inventory matching heuristic
+│   │   └── versions.py          # Inventory versions ↔ affected version ranges from NVD
 │   ├── assets/
 │   │   └── importer.py          # Safe CSV asset-inventory importer
 │   ├── exporters/
@@ -432,6 +441,8 @@ threatlens/
     ├── test_lookup_reliability.py      # Provider failures, limits, scores, key redaction
     ├── test_log_extraction.py          # What is and is not an IOC, hostile lines, encodings, log shapes
     ├── test_asset_exposure.py          # Missing or differently written inventory data
+    ├── test_versions.py                # Version comparison, and the decisions that follow from it
+    ├── test_lookup_limits.py           # Large logs, request limits, interruption
     ├── test_output_and_storage.py      # Every output, exports, database, offline runs of the real program
     ├── test_live_providers.py          # Real provider responses, using your keys (opt-in, --run-e2e)
     └── test_cli_e2e.py                 # Full CLI run against real NVD API (opt-in, --run-e2e)
@@ -461,6 +472,8 @@ threatlens/
 | [NVD / NIST](https://nvd.nist.gov/developers/request-an-api-key) | Optional | No key required; a free key makes scans of many CVEs about 10 times faster |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Not needed | Free, no key |
 | [FIRST.org EPSS](https://www.first.org/epss/) | Not needed | Free, no key |
+
+> ⚠️ **Using it at work:** VirusTotal does not allow its free public API in commercial products or services, or in business workflows that do not contribute new files ([terms](https://docs.virustotal.com/docs/public-vs-premium-api)). Use a premium key, or leave VirusTotal out with `--apis`. Check the other providers' terms too.
 
 SIEM export destinations (also read from `config/keys.env`, all optional and opt-in via `--export`): `SPLUNK_HEC_URL` / `SPLUNK_HEC_TOKEN` / `SPLUNK_ALLOWED_HOSTS`, `ELASTIC_URL` / `ELASTIC_API_KEY` / `ELASTIC_ALLOWED_HOSTS`, and `SENTINEL_TENANT_ID` / `SENTINEL_CLIENT_ID` / `SENTINEL_CLIENT_SECRET` / `SENTINEL_DCE_ENDPOINT` / `SENTINEL_DCR_IMMUTABLE_ID` / `SENTINEL_STREAM_NAME`. The Splunk and Elastic allow-list variables are required comma-separated exact DNS names or IP addresses; wildcards are rejected. `SPLUNK_HEC_URL` may be the server address or the full collector address. Events carry `@timestamp` (the time of the lookup) and `investigation_id`.
 
@@ -508,6 +521,8 @@ pytest tests/test_cli_e2e.py tests/test_live_providers.py --run-e2e -v
 | `test_lookup_reliability.py` | Each kind of provider failure, rate limits, CVSS selection, key redaction in logs and tracebacks, refused internal names |
 | `test_log_extraction.py` | What is and is not an IOC, hostile lines in linear time, Windows encodings, Sysmon/Suricata/Zeek export shapes |
 | `test_asset_exposure.py` | Missing or differently written inventory data never reads as "Not affected"; inventory file formats |
+| `test_versions.py` | Versions as vendors write them against NVD ranges; no isolation without an affected version; backported fixes |
+| `test_lookup_limits.py` | Which IOCs VirusTotal is asked about, request budget, free-key limit, interruption |
 | `test_output_and_storage.py` | 80-column output, report contents, partial SIEM failures, database safety, watchlist outages, and offline runs of the real program |
 | `test_live_providers.py` | Opt-in check of every provider's real responses with the keys in `config/keys.env` (`--run-e2e`); providers without a key are skipped |
 | `test_cli_e2e.py` | Full subprocess run: `python main.py -c CVE-2021-44228 --apis nvd --format json` → exit 0, valid JSON, correct verdict |
@@ -570,13 +585,16 @@ pytest tests/test_cli_e2e.py tests/test_live_providers.py --run-e2e -v
 
 ## 🖼️ Screenshots
 
+**What to do about each CVE, on which host, in which order** (example inventory, live data)
+
 <p align="center">
-  <img src="./screenshots/Screenshot 2026-04-26 223347.png" width="45%" alt="IP Usage">
-  <img src="./screenshots/Screenshot 2026-04-26 223543.png" width="45%" alt="Combo lookup #2">
-  <img src="./screenshots/Screenshot 2026-04-26 223602.png" width="45%" alt="Combo lookup #1">
-  <img src="./screenshots/Screenshot 2026-04-26 223650.png" width="45%" alt="Clean IP verdict">
-  <img src="./screenshots/Screenshot 2026-04-26 223744.png" width="45%" alt="Malicious and safe IP comparison">
-  <img src="./screenshots/Screenshot 2026-04-26 224246.png" width="45%" alt="Hash lookup">
+  <img src="./screenshots/decision-cards.png" width="90%" alt="CVE decision cards: two hosts to isolate, and an internal database to patch first">
+</p>
+
+**Every IOC in a log, with what each source said and when**
+
+<p align="center">
+  <img src="./screenshots/ioc-lookup.png" width="90%" alt="Results for two IPs, a domain and a file hash, with evidence dates and VirusTotal engine names">
 </p>
 
 ---

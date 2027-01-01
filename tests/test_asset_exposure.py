@@ -17,6 +17,7 @@ CHECKED = {"nvd": {}, "epss": {}, "cisa_kev": {"listed": False}}
 def _result(*products, **fields):
     result = EnrichmentResult(ioc=IOC("CVE-2024-0001", IOCType.CVE), sources=dict(CHECKED))
     result.affected_cpe_products = list(products)
+    result.affected_versions = {product: ["*"] for product in products}  # names are compared here, not versions
     for name, value in fields.items():
         setattr(result, name, value)
     return result
@@ -126,13 +127,13 @@ class TestDecisionNeedsAnswers:
         assert decide(result, correlate(result, apart)).decision == Decision.PATCH
         assert decide(result, correlate(result, [_asset("Log4j")])).decision == Decision.ISOLATE
 
-    def test_card_names_hosts_and_says_versions_are_not_compared(self):
+    def test_card_names_hosts_and_open_questions(self):
         result = _result("apache:log4j", cisa_kev=True, cisa_kev_due_date="2027-01-10")
         result.sources["cisa_kev"] = {"listed": True, "required_action": "Apply the update."}
         card = decide(result, correlate(result, [_asset("Log4j", internet_facing=None)]))
         text = " ".join(card.reasons)
         assert all(part in text for part in (
-            "h1", "Versions are not compared", "2027-01-10", "Apply the update.", "does not say whether",
+            "h1", "An affected version", "2027-01-10", "Apply the update.", "does not say whether",
         ))
         assert card.to_dict()["assets"][0]["match"] == "confirmed"
 
