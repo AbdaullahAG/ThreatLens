@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.exporters.dispatcher import results_to_events
 from src.enrichers.cisa_kev import CISAKEVEnricher
 from src.enrichers.epss import EPSSEnricher
 from src.enrichers.nvd import NVDEnricher
@@ -200,3 +201,50 @@ class TestNVDResponseValidation:
             )
         assert result.sources == {}
         assert "nvd" in result.errors
+
+    def _enrich_with_matches(self, matches):
+        body = self._body()
+        body["vulnerabilities"][0]["cve"]["configurations"] = [{"nodes": [{"cpeMatch": matches}]}]
+        enricher = self._enricher()
+        ioc = IOC("CVE-2021-44228", IOCType.CVE)
+        with patch.object(enricher.session, "get", return_value=_mock_response(200, body)):
+            return enricher.enrich(ioc, EnrichmentResult(ioc=ioc))
+
+    def test_nvd_keeps_every_product_for_matching_but_caps_display(self):
+        result = self._enrich_with_matches(
+            [{"criteria": f"cpe:2.3:a:vendor:product_{i:03d}:*", "vulnerable": True} for i in range(300)]
+        )
+        assert len(result.affected_cpe_products) == 300
+        assert len(result.affected_products) == 20
+        assert result.affected_products_truncated is False
+        assert result.sources["nvd"]["affected_count"] == 300
+
+    def test_nvd_skips_platforms_that_are_not_vulnerable(self):
+        result = self._enrich_with_matches([
+            {"criteria": "cpe:2.3:a:google:chrome:*", "vulnerable": True},
+            {"criteria": "cpe:2.3:o:microsoft:windows:-", "vulnerable": False},
+        ])
+        assert result.affected_cpe_products == ["google:chrome"]
+
+    def test_nvd_unescapes_cpe_names(self):
+        result = self._enrich_with_matches(
+            [{"criteria": r"cpe:2.3:a:f5:big\-ip_access\:policy:1.0:*", "vulnerable": True}]
+        )
+        assert result.affected_cpe_products == ["f5:big-ip access policy"]
+
+    def test_nvd_unreadable_product_marks_list_incomplete(self):
+        result = self._enrich_with_matches([
+            {"criteria": "cpe:2.3:a:apache:log4j:*", "vulnerable": True},
+            {"criteria": "not-a-cpe", "vulnerable": True},
+        ])
+        assert result.affected_cpe_products == ["apache:log4j"]
+        assert result.affected_products_truncated is True
+
+    def test_full_product_list_survives_cache_and_stays_out_of_siem_events(self, tmp_path):
+        result = self._enrich_with_matches([{"criteria": "cpe:2.3:a:apache:log4j:*", "vulnerable": True}])
+        store = InvestigationStore(str(tmp_path / "cache.db"))
+        store.cache_result(result, expires_at=9_999_999_999)
+        assert store.get_cached(result.ioc, now=1).affected_cpe_products == ["apache:log4j"]
+        event = results_to_events([result])[0]
+        assert "affected_cpe_products" not in event
+        assert event["affected_products"] == ["Apache Log4J"]

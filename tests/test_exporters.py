@@ -6,6 +6,8 @@ import json
 from unittest.mock import MagicMock, patch
 
 
+import pytest
+
 from src.exporters.base import BaseExporter, ExportResult
 from src.exporters.dispatcher import build_exporters, export_results
 from src.exporters.elastic import ElasticExporter
@@ -90,7 +92,7 @@ class TestSplunkExporter:
 class TestElasticExporter:
     def test_send_batch_uses_bulk_ndjson(self):
         exporter = ElasticExporter(elastic_url="https://es.internal:9200", api_key="key123", allowed_hosts=ELASTIC_HOSTS)
-        with patch.object(exporter.session, "post", return_value=_ok_response()) as mock_post:
+        with patch.object(exporter.session, "post", return_value=_ok_response({"errors": False})) as mock_post:
             result = exporter.send_batch([{"ioc": "8.8.8.8"}])
         assert result.success is True
         call_kwargs = mock_post.call_args.kwargs
@@ -205,3 +207,25 @@ class TestDispatcher:
         assert outcomes[1].success is False
         assert "boom" not in outcomes[1].error
         assert "failed" in outcomes[1].error.lower()
+
+
+@pytest.mark.parametrize(("dcr_id", "valid"), [
+    ("dcr-" + "0123456789abcdef" * 2, True),  # the format Azure issues
+    ("123e4567-e89b-12d3-a456-426614174000", True),
+    ("dcr-123", False),
+    ("dcr-" + "0" * 32 + "/../x", False),
+    ("", False),
+])
+def test_sentinel_accepts_azure_dcr_ids(dcr_id, valid):
+    def build():
+        return SentinelExporter(
+            tenant_id="123e4567-e89b-12d3-a456-426614174000",
+            client_id="client", client_secret="secret",
+            dce_endpoint="https://example-abcd.eastus-1.ingest.monitor.azure.com",
+            dcr_immutable_id=dcr_id, stream_name="Custom-ThreatLens_CL",
+        )
+    if valid:
+        assert build().dcr_immutable_id == dcr_id
+    else:
+        with pytest.raises(ValueError):
+            build()

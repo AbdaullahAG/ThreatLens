@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+from src import __version__
 from src.decision.cve_decision import Decision, CVEDecisionCard
 from src.evidence.pack import EvidencePackBuilder
 from src.models import IOC, IOCType, EnrichmentResult
@@ -61,7 +62,7 @@ class TestEvidencePackBuilder:
             manifest = json.loads(archive.read("manifest.json"))
         assert manifest["investigation_id"] == "inv-004"
         assert manifest["tool"] == "ThreatLens"
-        assert manifest["version"] == "2.2.0"
+        assert manifest["version"] == __version__
 
     def test_secret_like_strings_are_redacted(self, tmp_path):
         results = _results()

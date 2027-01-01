@@ -26,69 +26,87 @@ _NETWORK_CONNECT = "3"
 _ALLOWED_EVENT_FIELDS = {"Hashes", "DestinationIp", "SourceIp", "DestinationHostname"}
 
 
+def _named_values(event_data: object) -> dict:
+    """Fields of an EventData block, written as an object or as a list of name/value pairs."""
+    if not isinstance(event_data, dict):
+        return {}
+    data = event_data.get("Data")
+    if isinstance(data, dict):
+        return data
+    if not isinstance(data, list):
+        return event_data
+    named = {}
+    for item in data[:128]:
+        if isinstance(item, dict):
+            name = item.get("@Name") or item.get("Name")
+            if isinstance(name, str):
+                named[name] = next((item[key] for key in ("#text", "Value", "text") if key in item), None)
+    return named
+
+
 def _event_data(event: dict) -> dict:
     """
-    Normalise the handful of shapes JSON-exported Sysmon events show up in:
-    a flat dict, an ``EventData`` dict, or the nested Windows Event Log
-    JSON shape ``{"Event": {"System": {...}, "EventData": {"Data": [...]}}}``.
+    Normalise the shapes in which JSON-exported Sysmon events show up: a flat
+    object, an ``EventData`` block, the Windows Event Log shape
+    ``{"Event": {"System": ..., "EventData": ...}}`` (evtx_dump, python-evtx),
+    and Winlogbeat's ``{"winlog": {"event_data": ...}}``.
     """
-    if "EventData" in event and isinstance(event["EventData"], dict):
-        return {
-            key: value for key, value in event["EventData"].items()
-            if key in _ALLOWED_EVENT_FIELDS and isinstance(value, str) and len(value) <= 4096
-        }
-
-    nested = event.get("Event")
-    if isinstance(nested, dict):
-        event_data = nested.get("EventData")
-        if isinstance(event_data, dict):
-            data = event_data.get("Data")
-            if isinstance(data, list):
-                out = {}
-                for item in data[:128]:
-                    if isinstance(item, dict) and item.get("@Name") in _ALLOWED_EVENT_FIELDS:
-                        value = item.get("#text")
-                        if isinstance(value, str) and len(value) <= 4096:
-                            out[item["@Name"]] = value
-                return out
-            if isinstance(data, dict):
-                return {key: value for key, value in data.items() if key in _ALLOWED_EVENT_FIELDS}
-    return {key: value for key, value in event.items() if key in _ALLOWED_EVENT_FIELDS}
+    nested, winlog = event.get("Event"), event.get("winlog")
+    if isinstance(winlog, dict):
+        fields = _named_values(winlog.get("event_data"))
+    elif isinstance(nested, dict):
+        fields = _named_values(nested.get("EventData"))
+    elif isinstance(event.get("EventData"), dict):
+        fields = _named_values(event["EventData"])
+    else:
+        fields = event
+    return {
+        key: value for key, value in fields.items()
+        if key in _ALLOWED_EVENT_FIELDS and isinstance(value, str) and len(value) <= 4096
+    }
 
 
 def _event_id(event: dict) -> str | None:
-    if "EventID" in event:
-        event_id = event["EventID"]
-        return str(event_id) if event_id in (1, 3, "1", "3") else None
-    system = event.get("Event", {}).get("System") if isinstance(event.get("Event"), dict) else None
-    if isinstance(system, dict):
-        event_id = system.get("EventID")
-        if isinstance(event_id, dict):
-            event_id = event_id.get("#text")
-            return str(event_id) if event_id in (1, 3, "1", "3") else None
-        if event_id is not None:
-            return str(event_id) if event_id in (1, 3, "1", "3") else None
+    """The event's ID as text, or None if this is not a Windows event."""
+    nested, winlog = event.get("Event"), event.get("winlog")
+    system = nested.get("System") if isinstance(nested, dict) else event.get("System")
+    candidates = (
+        event.get("EventID"),
+        system.get("EventID") if isinstance(system, dict) else None,
+        winlog.get("event_id") if isinstance(winlog, dict) else None,
+    )
+    for value in candidates:
+        if isinstance(value, dict):
+            value = value.get("#text", value.get("Value"))
+        if isinstance(value, (int, str)) and not isinstance(value, bool):
+            return str(value).strip()
     return None
 
 
 class SysmonParser:
-    def __init__(self, max_file_bytes: int = 50 * 1024 * 1024, max_lines: int = 500_000, max_iocs: int = 5_000):
+    def __init__(
+        self, max_file_bytes: int = 50 * 1024 * 1024, max_lines: int = 500_000, max_iocs: int = 5_000,
+        allow_private: bool = False,
+    ):
         self.max_file_bytes = max_file_bytes
         self.max_lines = max_lines
         self.max_iocs = max_iocs
+        self.allow_private = allow_private
 
     def parse_file(self, path: str) -> LogParseResult:
-        collector = IOCCollector(self.max_iocs)
-        malformed = 0
+        collector = IOCCollector(self.max_iocs, allow_private=self.allow_private)
+        malformed = recognised = readable = 0
 
-        for _line_number, event in iter_jsonl_events(path, self.max_file_bytes, self.max_lines):
+        for _line_number, event in iter_jsonl_events(
+            path, self.max_file_bytes, self.max_lines, collector.mark_truncated
+        ):
             if event is None:
                 malformed += 1
                 continue
+            readable += 1
             event_id = _event_id(event)
+            recognised += event_id is not None
             data = _event_data(event)
-            if not isinstance(data, dict):
-                continue
             if event_id == _PROCESS_CREATE:
                 self._extract_process_create(data, collector)
             elif event_id == _NETWORK_CONNECT:
@@ -101,6 +119,7 @@ class SysmonParser:
             stats=collector.stats(),
             truncated=collector.truncated,
             malformed_lines=malformed,
+            unrecognised=bool(readable and not recognised),
         )
 
     @staticmethod
@@ -119,4 +138,4 @@ class SysmonParser:
     def _extract_network_connect(data: dict, collector: IOCCollector) -> None:
         collector.add(data.get("DestinationIp"), IOCType.IP)
         collector.add(data.get("SourceIp"), IOCType.IP)
-        collector.add(data.get("DestinationHostname"), IOCType.DOMAIN)
+        collector.add_host(data.get("DestinationHostname"))

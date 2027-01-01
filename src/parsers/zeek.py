@@ -19,13 +19,17 @@ _UNSET = {"-", "(empty)", ""}
 
 
 class ZeekParser:
-    def __init__(self, max_file_bytes: int = 50 * 1024 * 1024, max_lines: int = 500_000, max_iocs: int = 5_000):
+    def __init__(
+        self, max_file_bytes: int = 50 * 1024 * 1024, max_lines: int = 500_000, max_iocs: int = 5_000,
+        allow_private: bool = False,
+    ):
         self.max_file_bytes = max_file_bytes
         self.max_lines = max_lines
         self.max_iocs = max_iocs
+        self.allow_private = allow_private
 
     def parse_file(self, path: str) -> LogParseResult:
-        collector = IOCCollector(self.max_iocs)
+        collector = IOCCollector(self.max_iocs, allow_private=self.allow_private)
         malformed = 0
 
         separator = "\t"
@@ -99,12 +103,11 @@ class ZeekParser:
         # http.log
         host = get("host")
         uri = get("uri")
-        collector.add(host, IOCType.DOMAIN)
-        if host and uri:
-            collector.add(f"http://{host}{uri}", IOCType.URL)
+        collector.add_host(host)
+        collector.add_request(host, uri)
 
         # ssl.log (SNI)
-        collector.add(get("server_name"), IOCType.DOMAIN)
+        collector.add_host(get("server_name"))
 
         # files.log
         for hash_field in ("md5", "sha1", "sha256"):

@@ -30,7 +30,7 @@ def _flatten_strings(
     if _budget[0] < 0 or _depth > 20 or len(out) >= 1_000:
         return
     if isinstance(value, str):
-        if len(value) <= 4_096:
+        if len(value) <= 65_536:
             out.append(value)
     elif isinstance(value, dict):
         for v in value.values():
@@ -47,18 +47,25 @@ def _flatten_strings(
 class JSONLParser:
     """Streaming, schema-agnostic JSON-Lines IOC extractor."""
 
-    def __init__(self, max_file_bytes: int = 20 * 1024 * 1024, max_lines: int = 200_000, max_iocs: int = 5_000):
+    def __init__(
+        self, max_file_bytes: int = 20 * 1024 * 1024, max_lines: int = 200_000, max_iocs: int = 5_000,
+        allow_private: bool = False,
+    ):
         self.max_file_bytes = max_file_bytes
         self.max_lines = max_lines
         self.max_iocs = max_iocs
-        self._text_parser = IOCParser(max_file_bytes=max_file_bytes, max_iocs=max_iocs)
+        self.allow_private = allow_private
+        self._text_parser = IOCParser(max_file_bytes=max_file_bytes, max_iocs=max_iocs, allow_private=allow_private)
 
     def parse_file(self, path: str) -> LogParseResult:
         all_iocs: dict[str, object] = {}
         malformed = 0
         truncated = False
+        limits: list[bool] = []
 
-        for _line_number, event in iter_jsonl_events(path, self.max_file_bytes, self.max_lines):
+        for _line_number, event in iter_jsonl_events(
+            path, self.max_file_bytes, self.max_lines, lambda: limits.append(True)
+        ):
             if len(all_iocs) >= self.max_iocs:
                 truncated = True
                 break
@@ -71,7 +78,7 @@ class JSONLParser:
                 continue
             sub_result = self._text_parser.parse_text("\n".join(strings))
             for ioc in sub_result.iocs:
-                key = f"{ioc.ioc_type}:{ioc.value.lower()}"
+                key = f"{ioc.ioc_type}:{ioc.value}"
                 if key not in all_iocs and len(all_iocs) < self.max_iocs:
                     all_iocs[key] = ioc
             if sub_result.truncated:
@@ -82,4 +89,4 @@ class JSONLParser:
         for ioc in iocs:
             stats[ioc.ioc_type.value.lower()] += 1
 
-        return LogParseResult(iocs=iocs, stats=stats, truncated=truncated, malformed_lines=malformed)
+        return LogParseResult(iocs=iocs, stats=stats, truncated=truncated or bool(limits), malformed_lines=malformed)

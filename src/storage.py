@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -19,21 +20,118 @@ MAX_HISTORY_QUERY_LIMIT = 500
 MAX_HISTORY_QUERY_LENGTH = 256
 MAX_HISTORY_INDEX_ROWS = 100_000
 
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS investigations (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    total_iocs INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS investigation_items (
+    investigation_id TEXT NOT NULL,
+    result_index INTEGER NOT NULL,
+    ioc_type TEXT NOT NULL,
+    ioc_value TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    severity TEXT,
+    confidence_score INTEGER NOT NULL DEFAULT 0,
+    sources_json TEXT NOT NULL,
+    PRIMARY KEY (investigation_id, result_index),
+    FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_investigation_items_ioc
+    ON investigation_items (ioc_type, ioc_value, investigation_id);
+CREATE INDEX IF NOT EXISTS idx_investigation_items_verdict
+    ON investigation_items (verdict, severity, investigation_id);
+CREATE TABLE IF NOT EXISTS application_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feed_cache (
+    feed_name TEXT PRIMARY KEY,
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hostname TEXT,
+    ip_address TEXT,
+    criticality TEXT NOT NULL,
+    internet_facing INTEGER NOT NULL DEFAULT 0,
+    exposure_known INTEGER NOT NULL DEFAULT 1,
+    owner TEXT,
+    product TEXT,
+    components TEXT,
+    imported_at TEXT NOT NULL,
+    source_file TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assets_hostname ON assets (hostname);
+CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets (ip_address);
+CREATE TABLE IF NOT EXISTS watchlist (
+    ioc_type TEXT NOT NULL,
+    ioc_value TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    expires_at INTEGER,
+    PRIMARY KEY (ioc_type, ioc_value)
+);
+CREATE TABLE IF NOT EXISTS watchlist_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ioc_type TEXT NOT NULL,
+    ioc_value TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    changed_fields TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_observations_latest
+    ON watchlist_observations (ioc_type, ioc_value, id DESC);
+"""
+
+# The listing never loads the stored results, which can be large; they are
+# read afterwards for the few rows that are returned.
+_HISTORY_COLUMNS = """SELECT inv.id, inv.created_at, ii.result_index, ii.ioc_type,
+                             ii.ioc_value, ii.verdict, ii.severity, ii.confidence_score, ii.sources_json
+                      FROM investigation_items AS ii JOIN investigations AS inv
+                        ON inv.id = ii.investigation_id """
+
+# Which source each watched value comes from. A value is compared only when
+# that source answered both times.
+_WATCHED_FIELDS = {
+    "abuse_score": "abuseipdb", "malicious_votes": "virustotal", "suspicious_votes": "virustotal",
+    "positives": "virustotal", "total_scanners": "virustotal", "cvss_score": "nvd",
+    "epss_score": "epss", "cisa_kev": "cisa_kev",
+}
+
 
 class InvestigationStore:
     def __init__(self, path: str):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Whether the last history search matched more rows than it returned.
+        self.history_truncated = False
+        self._restrict_access()
         self._initialize()
 
+    def _restrict_access(self) -> None:
+        """Keep the database, which holds the inventory and full URLs, to its owner."""
+        try:
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+            if self.path.stat().st_mode & 0o077:
+                self.path.chmod(0o600)
+        except OSError:
+            pass  # not ours to change; opening it reports any real problem
+
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=15)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
     def _initialize(self) -> None:
         with self._connect() as conn:
+            # One writer at a time: parallel first runs would otherwise create
+            # or upgrade the same tables twice.
+            conn.execute("BEGIN IMMEDIATE")
             cache_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(enrichment_cache)").fetchall()
@@ -71,72 +169,14 @@ class InvestigationStore:
                 )
                 conn.execute("DROP TABLE enrichment_cache_legacy")
 
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS investigations (
-                    id TEXT PRIMARY KEY,
-                    created_at TEXT NOT NULL,
-                    total_iocs INTEGER NOT NULL,
-                    payload TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS investigation_items (
-                    investigation_id TEXT NOT NULL,
-                    result_index INTEGER NOT NULL,
-                    ioc_type TEXT NOT NULL,
-                    ioc_value TEXT NOT NULL,
-                    verdict TEXT NOT NULL,
-                    severity TEXT,
-                    confidence_score INTEGER NOT NULL DEFAULT 0,
-                    sources_json TEXT NOT NULL,
-                    PRIMARY KEY (investigation_id, result_index),
-                    FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_investigation_items_ioc
-                    ON investigation_items (ioc_type, ioc_value, investigation_id);
-                CREATE INDEX IF NOT EXISTS idx_investigation_items_verdict
-                    ON investigation_items (verdict, severity, investigation_id);
-                CREATE TABLE IF NOT EXISTS application_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS feed_cache (
-                    feed_name TEXT PRIMARY KEY,
-                    fetched_at INTEGER NOT NULL,
-                    expires_at INTEGER NOT NULL,
-                    payload TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS assets (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    hostname TEXT,
-                    ip_address TEXT,
-                    criticality TEXT NOT NULL,
-                    internet_facing INTEGER NOT NULL DEFAULT 0,
-                    owner TEXT,
-                    product TEXT,
-                    imported_at TEXT NOT NULL,
-                    source_file TEXT
-                );
-                CREATE INDEX IF NOT EXISTS idx_assets_hostname ON assets (hostname);
-                CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets (ip_address);
-                CREATE TABLE IF NOT EXISTS watchlist (
-                    ioc_type TEXT NOT NULL,
-                    ioc_value TEXT NOT NULL,
-                    added_at TEXT NOT NULL,
-                    expires_at INTEGER,
-                    PRIMARY KEY (ioc_type, ioc_value)
-                );
-                CREATE TABLE IF NOT EXISTS watchlist_observations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ioc_type TEXT NOT NULL,
-                    ioc_value TEXT NOT NULL,
-                    observed_at TEXT NOT NULL,
-                    snapshot TEXT NOT NULL,
-                    changed_fields TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_watchlist_observations_latest
-                    ON watchlist_observations (ioc_type, ioc_value, id DESC);
-                """
-            )
+            for statement in _SCHEMA.split(";"):  # executescript() would end the transaction
+                if statement.strip():
+                    conn.execute(statement)
+            asset_columns = {row["name"] for row in conn.execute("PRAGMA table_info(assets)")}
+            if "components" not in asset_columns:  # created before 2.4
+                conn.execute("ALTER TABLE assets ADD COLUMN components TEXT")
+            if "exposure_known" not in asset_columns:
+                conn.execute("ALTER TABLE assets ADD COLUMN exposure_known INTEGER NOT NULL DEFAULT 1")
             self._backfill_investigation_index(conn)
 
     def get_cached(
@@ -151,16 +191,17 @@ class InvestigationStore:
         return EnrichmentResult.from_dict(json.loads(row["payload"])) if row else None
 
     def get_cached_any_scope(self, ioc: IOC, now: int) -> Optional[EnrichmentResult]:
-        """Return the freshest valid scoped result for an offline lookup."""
+        """Return the most complete valid result for an offline lookup, then the newest."""
         with self._connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """SELECT payload FROM enrichment_cache
                    WHERE ioc_type = ? AND ioc_value = ? AND provider_scope != 'legacy-unscoped'
                      AND expires_at > ?
-                   ORDER BY expires_at DESC LIMIT 1""",
+                   ORDER BY expires_at DESC LIMIT 50""",
                 (ioc.ioc_type.value, ioc.value, now),
-            ).fetchone()
-        return EnrichmentResult.from_dict(json.loads(row["payload"])) if row else None
+            ).fetchall()
+        results = [EnrichmentResult.from_dict(json.loads(row["payload"])) for row in rows]
+        return max(results, key=lambda result: (len(result.sources), result.looked_up_at), default=None)
 
     def cache_result(
         self,
@@ -208,8 +249,12 @@ class InvestigationStore:
     # Asset inventory
     # ------------------------------------------------------------------
 
-    def replace_assets(self, assets: Iterable[AssetRecord], source_file: str) -> int:
-        """Replace all previously imported assets with a freshly imported set."""
+    def replace_assets(self, assets: Iterable[AssetRecord], source_file: str, unread_rows: int = 0) -> int:
+        """Replace all previously imported assets with a freshly imported set.
+
+        ``unread_rows`` counts rows of the file that could not be imported, so
+        that nothing is declared "Not affected" without them.
+        """
         imported_at = datetime.now(timezone.utc).isoformat()
         rows = [
             (
@@ -217,8 +262,10 @@ class InvestigationStore:
                 asset.ip_address,
                 asset.criticality,
                 1 if asset.internet_facing else 0,
+                0 if asset.internet_facing is None else 1,
                 asset.owner,
                 asset.product,
+                asset.components,
                 imported_at,
                 source_file,
             )
@@ -228,16 +275,32 @@ class InvestigationStore:
             conn.execute("DELETE FROM assets")
             conn.executemany(
                 """INSERT INTO assets
-                   (hostname, ip_address, criticality, internet_facing, owner, product, imported_at, source_file)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (hostname, ip_address, criticality, internet_facing, exposure_known, owner, product,
+                    components, imported_at, source_file)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 rows,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO application_metadata (key, value) VALUES ('unread_asset_rows', ?)",
+                (str(int(unread_rows)),),
             )
         return len(rows)
 
+    def unread_asset_rows(self) -> int:
+        """Rows of the current inventory's file that could not be imported."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM application_metadata WHERE key = 'unread_asset_rows'"
+            ).fetchone()
+        return int(row["value"]) if row else 0
+
     def list_assets(self) -> list[dict]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM assets").fetchall()
-        return [dict(row) for row in rows]
+            assets = [dict(row) for row in conn.execute("SELECT * FROM assets")]
+        for asset in assets:
+            if not asset.pop("exposure_known"):
+                asset["internet_facing"] = None
+        return assets
 
     def record_investigation(self, results: Iterable[EnrichmentResult]) -> str:
         result_list = list(results)
@@ -393,9 +456,7 @@ class InvestigationStore:
         ):
             raise ValueError(f"history query must be 1-{MAX_HISTORY_QUERY_LENGTH} characters")
         if exact_ioc is not None:
-            exact_value = validate_ioc(exact_ioc.value, exact_ioc.ioc_type, allow_private=True)
-        else:
-            exact_value = None
+            return self._exact_history(exact_ioc, limit)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_HISTORY_QUERY_LIMIT:
             raise ValueError(f"history limit must be between 1 and {MAX_HISTORY_QUERY_LIMIT}")
         if ioc_type is not None and ioc_type not in {item.value for item in IOCType}:
@@ -413,14 +474,9 @@ class InvestigationStore:
             raise ValueError("history start must not be after history end")
 
         query_needle = f"%{self._escape_like(query.strip())}%" if query is not None else None
-        exact_type = exact_ioc.ioc_type.value if exact_ioc is not None else None
-        sql = """SELECT inv.id, inv.created_at, inv.payload, ii.result_index, ii.ioc_type,
-                        ii.ioc_value, ii.verdict, ii.severity, ii.confidence_score, ii.sources_json
-                 FROM investigation_items AS ii JOIN investigations AS inv
-                   ON inv.id = ii.investigation_id
+        sql = _HISTORY_COLUMNS + """
                  WHERE (? OR (ii.ioc_value LIKE ? ESCAPE '\\' COLLATE NOCASE
                               OR ii.sources_json LIKE ? ESCAPE '\\' COLLATE NOCASE))
-                   AND (? OR (ii.ioc_type = ? AND ii.ioc_value = ? COLLATE NOCASE))
                    AND (? OR ii.ioc_type = ?)
                    AND (? OR ii.verdict = ?)
                    AND (? OR UPPER(COALESCE(ii.severity, '')) = ?)
@@ -429,7 +485,6 @@ class InvestigationStore:
                  ORDER BY inv.created_at DESC, ii.result_index ASC LIMIT ?"""
         parameters = (
             query is None, query_needle, query_needle,
-            exact_value is None, exact_type, exact_value,
             ioc_type is None, ioc_type,
             verdict is None, verdict,
             severity is None, severity.upper() if severity else None,
@@ -439,11 +494,35 @@ class InvestigationStore:
         )
         with self._connect() as conn:
             rows = conn.execute(sql, parameters).fetchall()
-        return self._history_rows(rows, limit)
+            return self._history_rows(conn, rows, limit)
 
-    @staticmethod
-    def _history_rows(rows: list[sqlite3.Row], limit: int) -> list[dict[str, Any]]:
+    def _exact_history(self, ioc: IOC, limit: int) -> list[dict[str, Any]]:
+        """Observations of one IOC, found through the index."""
+        value = validate_ioc(ioc.value, ioc.ioc_type, allow_private=True)
+        with self._connect() as conn:
+            rows = conn.execute(
+                _HISTORY_COLUMNS + """WHERE ii.ioc_type = ? AND ii.ioc_value = ?
+                   ORDER BY inv.created_at DESC, ii.result_index ASC LIMIT ?""",
+                (ioc.ioc_type.value, value, limit + 1),
+            ).fetchall()
+            return self._history_rows(conn, rows, limit)
+
+    def latest_observation(self, ioc: IOC) -> Optional[dict[str, Any]]:
+        """Verdict, sources and time of the last saved observation of an IOC."""
+        value = validate_ioc(ioc.value, ioc.ioc_type, allow_private=True)
+        with self._connect() as conn:
+            row = conn.execute(
+                _HISTORY_COLUMNS + """WHERE ii.ioc_type = ? AND ii.ioc_value = ?
+                   ORDER BY inv.created_at DESC, ii.result_index ASC LIMIT 1""",
+                (ioc.ioc_type.value, value),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"verdict": row["verdict"], "created_at": row["created_at"], "sources": json.loads(row["sources_json"])}
+
+    def _history_rows(self, conn: sqlite3.Connection, rows: list[sqlite3.Row], limit: int) -> list[dict[str, Any]]:
         """Materialize indexed metadata and the corresponding stored result."""
+        self.history_truncated = len(rows) > limit
         output: list[dict[str, Any]] = []
         payload_cache: dict[str, Any] = {}
         for row in rows[:limit]:
@@ -451,7 +530,10 @@ class InvestigationStore:
             try:
                 investigation_id = row["id"]
                 if investigation_id not in payload_cache:
-                    raw_payload = row["payload"]
+                    payload_cache.clear()  # rows of one investigation follow each other
+                    raw_payload = conn.execute(
+                        "SELECT payload FROM investigations WHERE id = ?", (investigation_id,)
+                    ).fetchone()["payload"]
                     if len(raw_payload) > 25 * 1024 * 1024:
                         payload_cache[investigation_id] = []
                     else:
@@ -594,6 +676,10 @@ class InvestigationStore:
                     "DELETE FROM watchlist WHERE ioc_type = ? AND ioc_value = ?",
                     (ioc_type, ioc_value),
                 )
+                conn.execute(
+                    "DELETE FROM watchlist_observations WHERE ioc_type = ? AND ioc_value = ?",
+                    (ioc_type, ioc_value),
+                )
                 removed += cursor.rowcount
         return removed
 
@@ -604,8 +690,8 @@ class InvestigationStore:
             "confidence_score": result.confidence_score,
             "sources": sorted(result.sources),
             "abuse_score": result.abuse_score if result.ioc.ioc_type.value == "IP" else None,
-            "malicious_votes": result.malicious_votes,
-            "suspicious_votes": result.suspicious_votes,
+            "malicious_votes": result.virustotal_votes("malicious"),
+            "suspicious_votes": result.virustotal_votes("suspicious"),
             "positives": result.positives if result.ioc.ioc_type.value == "Hash" else None,
             "total_scanners": result.total_scanners if result.ioc.ioc_type.value == "Hash" else None,
             "cvss_score": result.cvss_score,
@@ -634,20 +720,42 @@ class InvestigationStore:
                 (result.ioc.ioc_type.value, result.ioc.value),
             ).fetchone()
             previous = json.loads(previous_row["snapshot"]) if previous_row else None
-            if previous is None:
-                changed_fields = ["baseline"]
-            else:
-                changed_fields = [
-                    key for key, value in snapshot.items()
-                    if previous.get(key) != value
-                ]
+            before, after = set((previous or {}).get("sources") or []), set(result.sources)
+            missing = sorted(set(result.failed_sources) & before)
+            if not after:
+                return {
+                    "ioc": result.ioc, "observed_at": now.isoformat(), "changed_fields": [], "changes": [],
+                    "is_baseline": False, "unanswered": missing or sorted(result.errors),
+                }
+            changes = []
+            if previous is not None:
+                # What was not asked or not answered this time is not a change:
+                # its last known values stay, to be compared again next time.
+                for key, source in _WATCHED_FIELDS.items():
+                    if source not in after:
+                        snapshot[key] = previous.get(key)
+                    elif source in before and previous.get(key) != snapshot[key]:
+                        changes.append((key, previous.get(key), snapshot[key]))
+                if not before <= after:
+                    snapshot["verdict"] = previous.get("verdict")
+                elif previous.get("verdict") != result.verdict:
+                    changes.insert(0, ("verdict", previous.get("verdict"), result.verdict))
+                snapshot["sources"] = sorted(before | after)
+            changed_fields = ["baseline"] if previous is None else [key for key, _old, _new in changes]
 
             if persist:
                 observation_count = conn.execute(
                     "SELECT COUNT(*) FROM watchlist_observations"
                 ).fetchone()[0]
                 if observation_count >= MAX_WATCHLIST_OBSERVATIONS:
-                    raise ValueError("watchlist observation limit reached; export or archive the local database")
+                    # Make room from the oldest, but keep each IOC's latest one.
+                    conn.execute(
+                        """DELETE FROM watchlist_observations WHERE id IN (
+                               SELECT id FROM watchlist_observations WHERE id NOT IN (
+                                   SELECT MAX(id) FROM watchlist_observations GROUP BY ioc_type, ioc_value)
+                               ORDER BY id LIMIT ?)""",
+                        (max(1, MAX_WATCHLIST_OBSERVATIONS // 10),),
+                    )
                 conn.execute(
                     """INSERT INTO watchlist_observations
                        (ioc_type, ioc_value, observed_at, snapshot, changed_fields)
@@ -665,5 +773,7 @@ class InvestigationStore:
             "ioc": result.ioc,
             "observed_at": now.isoformat(),
             "changed_fields": changed_fields,
+            "changes": changes,
             "is_baseline": previous is None,
+            "unanswered": missing,
         }

@@ -80,7 +80,7 @@ class Config:
             file_values = dotenv_values(config_file)
 
         def get(key: str) -> Optional[str]:
-            return file_values.get(key) or os.environ.get(key)
+            return (file_values.get(key) or os.environ.get(key) or "").strip() or None
 
         self.abuseipdb_key = get("ABUSEIPDB_API_KEY")
         self.virustotal_key = get("VIRUSTOTAL_API_KEY")

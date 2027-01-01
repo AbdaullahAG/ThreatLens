@@ -6,9 +6,11 @@ https://docs.splunk.com/Documentation/Splunk/latest/Data/HECRESTendpoint
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import urlsplit
 
 from src.exporters.base import BaseExporter, ExportResult
+from src.utils.dates import parse_timestamp
 from src.utils.security import validate_https_endpoint
 
 
@@ -18,6 +20,8 @@ class SplunkExporter(BaseExporter):
     def __init__(self, hec_url: str, hec_token: str, index: str | None = None,
                  sourcetype: str = "threatlens", verify_tls: bool = True,
                  allowed_hosts: set[str] | None = None, **kwargs):
+        # Splunk shows the full collector address, so accept that as well.
+        hec_url = re.sub(r"/services/collector(/event)?$", "", hec_url.rstrip("/")) if isinstance(hec_url, str) else ""
         try:
             parsed = urlsplit(hec_url.rstrip("/"))
             host = (parsed.hostname or "").lower()
@@ -37,6 +41,11 @@ class SplunkExporter(BaseExporter):
     def _secrets(self) -> tuple[str, ...]:
         return (self.hec_token,)
 
+    @staticmethod
+    def _event_time(event: dict) -> dict:
+        looked_up = parse_timestamp(event.get("@timestamp"))
+        return {"time": int(looked_up.timestamp())} if looked_up else {}
+
     def send_batch(self, events: list[dict]) -> ExportResult:
         endpoint = f"{self.hec_url}/services/collector/event"
         headers = {
@@ -54,6 +63,7 @@ class SplunkExporter(BaseExporter):
                     {
                         "event": event,
                         "sourcetype": self.sourcetype,
+                        **self._event_time(event),
                         **({"index": self.index} if self.index else {}),
                     },
                     default=str,

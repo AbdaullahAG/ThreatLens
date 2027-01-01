@@ -3,9 +3,10 @@ Enricher Registry — maps IOC types to their enrichers and dispatches calls.
 """
 
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
-from src.models import IOC, EnrichmentResult
+from src.models import DEFAULT_STALE_AFTER_DAYS, IOC, EnrichmentResult
 from src.utils.config import Config
 from src.enrichers.abuseipdb import AbuseIPDBEnricher
 from src.enrichers.virustotal import VirusTotalEnricher
@@ -16,7 +17,7 @@ from src.enrichers.nvd import NVDEnricher
 from src.enrichers.cisa_kev import CISAKEVEnricher
 from src.enrichers.epss import EPSSEnricher
 from src.utils.quota import RequestBudget
-from src.utils.security import IOCValidationError, redact_secrets, validate_ioc
+from src.utils.security import IOCValidationError, redact_secrets, sensitive_parameters, validate_ioc
 
 logger = logging.getLogger("threatlens.registry")
 
@@ -74,15 +75,29 @@ def build_enrichers(
     return enrichers
 
 
+def ask_source(enricher, ioc: IOC, result: EnrichmentResult) -> None:
+    """Add one source's answer to ``result``, or the reason why there is none."""
+    try:
+        logger.debug(f"  → {enricher.name}")
+        enricher.enrich(ioc, result)
+    except Exception as e:
+        logger.error("Enricher %s failed: %s", enricher.name, redact_secrets(e, enricher.api_key))
+        result.errors[enricher.name] = "Provider response could not be processed safely"
+        result.failed_sources.append(enricher.name)
+
+
 def enrich_ioc(
     ioc: IOC,
     enrichers: list,
     external_ioc: Optional[IOC] = None,
     *,
     allow_private: bool = False,
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+    postponed: Optional[object] = None,
 ) -> EnrichmentResult:
     """
-    Run all compatible enrichers against a single IOC.
+    Run all compatible enrichers against a single IOC, except ``postponed``,
+    which the caller asks later with ``ask_source``.
     Returns a fully populated EnrichmentResult.
     """
     try:
@@ -101,25 +116,28 @@ def enrich_ioc(
         result.set_verdict()
         return result
 
-    result = EnrichmentResult(ioc=ioc)
+    result = EnrichmentResult(
+        ioc=ioc, stale_after_days=stale_after_days,
+        looked_up_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+    if external_ioc is not None and external_ioc.value != ioc.value:
+        result.notes.append(
+            "Looked up without its sensitive query parameter(s): "
+            + ", ".join(sensitive_parameters(ioc.value)) + "."
+        )
 
     compatible = [e for e in enrichers if ioc.ioc_type in e.supports]
 
     if not compatible:
-        result.errors["registry"] = f"No enrichers support IOC type: {ioc.ioc_type}"
+        result.errors["registry"] = f"No selected or configured source supports {ioc.ioc_type.value} lookups"
+        result.failed_sources.append("registry")
+        result.set_verdict()
         return result
 
     for enricher in sorted(compatible, key=lambda item: item.name):
-        try:
-            logger.debug(f"  → {enricher.name}")
-            result = enricher.enrich(external_ioc or ioc, result)
-            result.set_verdict()
-            if result.is_decisive():
-                result.explanation.append("Further provider lookups were skipped after a decisive signal.")
-                break
-        except Exception as e:
-            logger.error("Enricher %s failed: %s", enricher.name, redact_secrets(e, enricher.api_key))
-            result.errors[enricher.name] = "Provider response could not be processed safely"
+        if enricher is not postponed:
+            ask_source(enricher, external_ioc or ioc, result)
 
     # Derive final verdict after all enrichers have run
     result.set_verdict()

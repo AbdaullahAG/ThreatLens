@@ -34,15 +34,15 @@ def test_watchlist_observations_report_changes_and_no_history_does_not_persist(t
     ioc = IOC("8.8.8.8", IOCType.IP)
     store.add_watchlist_iocs([ioc])
 
-    baseline = store.record_watchlist_observation(EnrichmentResult(ioc=ioc))
+    baseline = store.record_watchlist_observation(EnrichmentResult(ioc=ioc, verdict="Clean", sources={"abuseipdb": {}}))
     assert baseline["is_baseline"] is True
-    changed = EnrichmentResult(ioc=ioc, verdict="Malicious", confidence_score=90, abuse_score=90)
+    changed = EnrichmentResult(ioc=ioc, verdict="Malicious", confidence_score=90, abuse_score=90, sources={"abuseipdb": {}})
     update = store.record_watchlist_observation(changed)
     assert update["changed_fields"]
     assert "verdict" in update["changed_fields"]
 
     transient = store.record_watchlist_observation(
-        EnrichmentResult(ioc=ioc, verdict="Unknown"), persist=False
+        EnrichmentResult(ioc=ioc, verdict="Clean", sources={"abuseipdb": {}}), persist=False
     )
     assert transient["changed_fields"]
     with sqlite3.connect(db_path) as connection:
