@@ -52,22 +52,26 @@
       <animateTransform attributeName="transform" type="rotate" from="0 0 0" to="360 0 0" dur="6s" repeatCount="indefinite"/>
     </g>
 
-    <!-- 6 source nodes representing the 6 APIs -->
+    <!-- one node per source -->
     <g fill="#7DE0F2">
       <circle cx="0" cy="-105" r="4.5"/>
-      <circle cx="91" cy="-52.5" r="4.5"/>
-      <circle cx="91" cy="52.5" r="4.5"/>
+      <circle cx="74.2" cy="-74.2" r="4.5"/>
+      <circle cx="105" cy="0" r="4.5"/>
+      <circle cx="74.2" cy="74.2" r="4.5"/>
       <circle cx="0" cy="105" r="4.5"/>
-      <circle cx="-91" cy="52.5" r="4.5"/>
-      <circle cx="-91" cy="-52.5" r="4.5"/>
+      <circle cx="-74.2" cy="74.2" r="4.5"/>
+      <circle cx="-105" cy="0" r="4.5"/>
+      <circle cx="-74.2" cy="-74.2" r="4.5"/>
     </g>
     <g stroke="#2A5568" stroke-width="1" stroke-dasharray="2 4">
       <line x1="0" y1="0" x2="0" y2="-105"/>
-      <line x1="0" y1="0" x2="91" y2="-52.5"/>
-      <line x1="0" y1="0" x2="91" y2="52.5"/>
+      <line x1="0" y1="0" x2="74.2" y2="-74.2"/>
+      <line x1="0" y1="0" x2="105" y2="0"/>
+      <line x1="0" y1="0" x2="74.2" y2="74.2"/>
       <line x1="0" y1="0" x2="0" y2="105"/>
-      <line x1="0" y1="0" x2="-91" y2="52.5"/>
-      <line x1="0" y1="0" x2="-91" y2="-52.5"/>
+      <line x1="0" y1="0" x2="-74.2" y2="74.2"/>
+      <line x1="0" y1="0" x2="-105" y2="0"/>
+      <line x1="0" y1="0" x2="-74.2" y2="-74.2"/>
     </g>
 
     <!-- central verdict shield -->
@@ -84,15 +88,15 @@
     <text x="72" y="184" font-size="17" letter-spacing="2.5" fill="#7B8CA3">MULTI-SOURCE THREAT INTELLIGENCE · CLI</text>
 
     <!-- prompt line -->
-    <text x="72" y="228" font-size="15" fill="#4FD1C5">$ <tspan fill="#C6D3E3">threatlens -i 45.33.32.156</tspan><tspan fill="#3C4A5C"> --format all</tspan></text>
+    <text x="72" y="228" font-size="15" fill="#4FD1C5">$ <tspan fill="#C6D3E3">python main.py -i 45.33.32.156</tspan><tspan fill="#3C4A5C"> --format all</tspan></text>
   </g>
 
   <!-- baseline tag row -->
   <g font-family="'JetBrains Mono','Fira Code',Consolas,monospace" font-size="12.5" fill="#5B6B80">
-    <text x="72" y="262">6 APIS</text>
-    <circle cx="150" cy="258" r="2" fill="#3C4A5C"/>
-    <text x="164" y="262">5 IOC TYPES</text>
-    <circle cx="266" cy="258" r="2" fill="#3C4A5C"/>
-    <text x="280" y="262">EXCEL · JSON · CSV</text>
+    <text x="72" y="262">8 SOURCES</text>
+    <circle cx="162" cy="258" r="2" fill="#3C4A5C"/>
+    <text x="178" y="262">5 IOC TYPES</text>
+    <circle cx="278" cy="258" r="2" fill="#3C4A5C"/>
+    <text x="294" y="262">EXCEL · JSON · CSV</text>
   </g>
 </svg>
