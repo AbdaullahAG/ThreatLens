@@ -38,7 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # GitHub offers no Python 3.9 for Ubuntu releases after 24.04.
+        os: [ubuntu-24.04, windows-latest]
         python-version: ['3.9', '3.13']
     steps:
       - uses: actions/checkout@v4
